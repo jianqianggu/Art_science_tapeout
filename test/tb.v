@@ -27,8 +27,13 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  // Replace tt_um_example with your module name:
-  tt_um_example user_project (
+  // RTL runs with a 10 kHz clock (10 cycles per ms) so the test finishes
+  // quickly. The gate-level netlist is fixed at the default CLK_HZ (10 MHz).
+`ifdef GL_TEST
+  tt_um_jianqianggu_avs_sink user_project (
+`else
+  tt_um_jianqianggu_avs_sink #(.CLK_HZ(10_000)) user_project (
+`endif
 
       // Include power ports for the Gate Level test:
 `ifdef GL_TEST
