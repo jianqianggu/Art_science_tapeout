@@ -78,6 +78,10 @@ module tt_um_jianqianggu_avs_sink #(
     wire        ev_caps, ev_acc, ev_rej, ev_rdy, has_avs;
     wire [3:0]  avs_pos;
     wire [6:0]  i15, i20;
+    wire        get_snk, snk_caps, snk_caps_ext;
+    wire [31:0] snk_pdo_5v, snk_pdo_avs;
+    wire [6:0]  snk_pdp;
+    wire [7:0]  snk_modes;
 
     avs_sink_fsm u_sink (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
@@ -86,6 +90,10 @@ module tt_um_jianqianggu_avs_sink #(
         .caps_i15(i15), .caps_i20(i20),
         .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy), .ev_error(1'b0),
         .ev_v_up(p_up), .ev_v_down(p_dn),
+        .ev_get_sink_cap(get_snk), .ev_get_sink_cap_ext(1'b0),
+        .snk_caps_send(snk_caps), .snk_caps_ext_send(snk_caps_ext),
+        .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs),
+        .snk_spr_pdp(snk_pdp), .snk_modes(snk_modes),
         .rdo(rdo), .rdo_send(rdo_send), .hard_reset_send(hr_send),
         .vbus_100mv(vbus), .ilim_50ma(ilim), .load_standby(standby), .state(st)
     );
@@ -93,7 +101,9 @@ module tt_um_jianqianggu_avs_sink #(
     fake_source u_src (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
         .rdo(rdo), .rdo_send(rdo_send), .hard_reset(hr_send),
+        .snk_caps(snk_caps), .snk_pdo_avs(snk_pdo_avs),
         .ev_caps(ev_caps), .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
+        .ev_get_sink_cap(get_snk),
         .caps_has_avs(has_avs), .caps_avs_pos(avs_pos), .caps_i15(i15), .caps_i20(i20)
     );
 
@@ -106,6 +116,6 @@ module tt_um_jianqianggu_avs_sink #(
     assign uio_out = {2'b00, (ilim >= 7'd60), standby, st};
     assign uio_oe  = 8'b0011_1111;
 
-    wire _unused = &{ena, uio_in, ui_in[7:2], 1'b0};
+    wire _unused = &{ena, uio_in, ui_in[7:2], snk_caps_ext, snk_pdo_5v, snk_pdp, snk_modes, 1'b0};
 
 endmodule

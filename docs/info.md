@@ -21,8 +21,10 @@ the whole negotiation runs on its own after reset:
 2. The charger sends Source_Capabilities with the 40 W set.
 3. The sink requests AVS 10.0 V at 2.65 A with Capability Mismatch set, then the
    charger replies Accept and PS_RDY.
-4. The charger re-advertises 3.0 A, and the sink re-requests 10.0 V at 3.0 A.
-   `FULL_3A` goes high.
+4. The charger asks the sink what it needs (Get_Sink_Cap). The sink answers with a
+   5 V fixed PDO and an SPR AVS APDO asking for 3 A in both ranges (`0xE004B12C`).
+5. Because the sink asked for 3 A, the charger re-advertises 3.0 A, and the sink
+   re-requests 10.0 V at 3.0 A. `FULL_3A` goes high.
 
 After that, UP and DOWN move the AVS voltage in 0.5 V steps between 10.0 V and
 20.0 V. Each press sends a new Request and waits for Accept and PS_RDY.
@@ -51,7 +53,7 @@ The display shows the voltage of the current contract on one digit: the volts ab
 | 5 | AVS below 3 A, upgrade pending |
 | 6 | AVS at 3 A |
 | 7 | hard reset |
-| 8 | no AVS offered |
+| 8 | no AVS offered (holds 5 V, sends Hard Reset after 30 s) |
 
 `LOAD_STANDBY` is high during large voltage steps, when the load must drop to
 standby current.
