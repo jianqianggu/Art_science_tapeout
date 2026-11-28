@@ -3,7 +3,7 @@ project:
   title:        "USB PD AVS sink demo"      # Project title
   author:       "Jianqiang"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "USB PD 3.2 SPR AVS sink: drives a FUSB302B to turn an AVS USB-C charger into a 10.0-20.0 V, 3 A supply set in 0.5 V steps"      # One line description of what your project does
+  description:  "USB PD 3.2 SPR AVS sink with the whole PD stack on chip (BMC, 4b5b, CRC-32, GoodCRC): turns an AVS USB-C charger into a 10.0-20.0 V, 3 A supply in 0.5 V steps"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     10000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -18,9 +18,21 @@ project:
   # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
   source_files:
     - "tt_um_jianqianggu_avs_sink.v"
+    - "tick_1ms.v"
+    - "ui_buttons.v"
+    - "pd_attach.v"
+    - "pd_bmc_rx.v"
+    - "pd_bmc_tx.v"
+    - "pd_4b5b_enc.v"
+    - "pd_4b5b_dec.v"
+    - "pd_crc32.v"
+    - "pd_rx_framer.v"
+    - "pd_tx_framer.v"
+    - "pd_phy.v"
+    - "pd_link.v"
+    - "pd_msg.v"
     - "avs_sink_fsm.v"
-    - "fusb302_ctrl.v"
-    - "i2c_master.v"
+    - "out_guard.v"
     - "vdisp_1digit.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
@@ -29,10 +41,10 @@ pinout:
   # Inputs
   ui[0]: "UP (+0.5 V)"
   ui[1]: "DOWN (-0.5 V)"
-  ui[2]: ""
-  ui[3]: ""
-  ui[4]: ""
-  ui[5]: ""
+  ui[2]: "CC1_RX (comparator)"
+  ui[3]: "CC2_RX (comparator)"
+  ui[4]: "VBUS_DET"
+  ui[5]: "FAULT_N (eFuse)"
   ui[6]: ""
   ui[7]: ""
 
@@ -47,14 +59,14 @@ pinout:
   uo[7]: "SEG_DP (.5 V)"
 
   # Bidirectional pins
-  uio[0]: "SCL (open drain)"
-  uio[1]: "SDA (open drain)"
-  uio[2]: "INT_N (unused)"
-  uio[3]: "FAULT_N (eFuse, in)"
-  uio[4]: "OUT_EN (eFuse)"
-  uio[5]: "FULL_3A"
-  uio[6]: "ATTACHED"
-  uio[7]: "LOAD_STANDBY"
+  uio[0]: "CC_TX (BMC level)"
+  uio[1]: "CC1_TX_EN"
+  uio[2]: "CC2_TX_EN"
+  uio[3]: "OUT_EN (eFuse)"
+  uio[4]: "FULL_3A"
+  uio[5]: "ATTACHED"
+  uio[6]: "LOAD_STANDBY"
+  uio[7]: "FAULT"
 
 # Do not change!
 yaml_version: 6

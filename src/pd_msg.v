@@ -1,33 +1,35 @@
 `default_nettype none
 `timescale 1ns/1ps
-// pd_ctrl.v
-// Connects pd_phy (BMC on the CC wire) to avs_sink_fsm:
-//   * attach: VBUS_DET high and exactly one CC comparator high (charger Rp)
-//     for 20 ms; that CC is the active one (plug orientation). Detach when
-//     VBUS_DET stays low for 2 ms.
-//   * parses received packets as they stream in (Source_Capabilities: finds
-//     the SPR AVS APDO) and turns good ones into events for the FSM,
-//   * builds Request / Sink_Capabilities / Accept / Not_Supported messages,
-//     keeps MessageIDCounter, filters repeated MessageIDs,
-//   * Hard Reset in both directions, Soft_Reset -> Accept.
-
-module pd_ctrl #(
-    parameter integer CLK_HZ = 10_000_000
-)(
+// pd_msg.v - USB PD message layer for a sink (R3.2 6.2-6.4), between
+// pd_link (bytes) and avs_sink_fsm (events).
+//   * parses received messages as they stream in; in Source_Capabilities it
+//     keeps the first SPR AVS APDO (position and 9-15 V / 15-20 V currents)
+//   * turns good messages into events; filters repeated MessageIDs; answers
+//     Soft_Reset with Accept and anything unsupported with Not_Supported
+//   * builds Request / Sink_Capabilities / Accept / Not_Supported, keeps the
+//     MessageIDCounter (reset by Hard Reset, Soft_Reset and detach)
+module pd_msg (
     input  wire        clk,
     input  wire        rst,
-    input  wire        tick_1ms,
+    input  wire        attached,
 
-    // Daughterboard
-    input  wire        cc1_rx,            // comparator: CC1 above ~0.55 V
-    input  wire        cc2_rx,
-    input  wire        vbus_det,          // VBUS present
-    output wire        cc_tx,             // BMC level to both drivers
-    output wire        cc1_tx_en,
-    output wire        cc2_tx_en,
+    // pd_link
+    output reg         tx_req,
+    output wire [3:0]  tx_len,
+    input  wire [3:0]  tx_idx,
+    output reg  [7:0]  tx_data,
+    input  wire        tx_ok,
+    input  wire        tx_fail,
+    input  wire        hr_sent,
+    input  wire        tx_busy,
+    input  wire        rx_valid,
+    input  wire [7:0]  rx_data,
+    input  wire [5:0]  rx_cnt,
+    input  wire        rx_end,
+    input  wire        rx_good,
+    input  wire        rx_hr,
 
-    // To avs_sink_fsm
-    output reg         attached,
+    // avs_sink_fsm
     output reg         ev_caps,
     output reg         caps_has_avs,
     output reg  [3:0]  caps_avs_pos,
@@ -39,8 +41,6 @@ module pd_ctrl #(
     output reg         ev_get_sink_cap,
     output reg         ev_hard_reset_rx,
     output reg         ev_error,
-
-    // From avs_sink_fsm
     input  wire [31:0] rdo,
     input  wire        rdo_send,
     input  wire        hard_reset_send,
@@ -48,60 +48,21 @@ module pd_ctrl #(
     input  wire [31:0] snk_pdo_5v,
     input  wire [31:0] snk_pdo_avs
 );
-
-    // ------------------------------------------------------------------
-    // Attach / orientation
-    // ------------------------------------------------------------------
-    reg [1:0] sv, s1, s2;
-    reg [4:0] acnt;
-    reg       cc2;
-
-    always @(posedge clk) begin
-        sv <= {sv[0], vbus_det};
-        s1 <= {s1[0], cc1_rx};
-        s2 <= {s2[0], cc2_rx};
-    end
-
-    // ------------------------------------------------------------------
-    // PHY
-    // ------------------------------------------------------------------
-    reg        tx_req;
-    wire [3:0] tx_idx;
-    reg  [7:0] tx_data;
-    wire       tx_ok, tx_fail, hr_sent, tx_busy;
-    wire       rx_valid, rx_end, rx_good, rx_hr;
-    wire [7:0] rx_data;
-    wire [5:0] rx_cnt;
-    wire       phy_tx, phy_en;
-
-    localparam [1:0] K_ACC = 2'd0, K_REQ = 2'd1, K_SNK = 2'd2, K_NS = 2'd3;
-    reg  [1:0] tx_kind;
-    wire [3:0] tx_n   = (tx_kind == K_REQ) ? 4'd4 : (tx_kind == K_SNK) ? 4'd8 : 4'd0;
-
-    pd_phy #(.CLK_HZ(CLK_HZ), .SOURCE(1'b0)) u_phy (
-        .clk(clk), .rst(rst || !attached),
-        .cc_rx(cc2 ? cc2_rx : cc1_rx), .cc_tx(phy_tx), .cc_tx_en(phy_en),
-        .tx_req(tx_req), .tx_hr(hard_reset_send && attached),
-        .tx_len(4'd2 + tx_n), .tx_idx(tx_idx), .tx_data(tx_data),
-        .tx_ok(tx_ok), .tx_fail(tx_fail), .hr_sent(hr_sent), .tx_busy(tx_busy),
-        .rx_valid(rx_valid), .rx_data(rx_data), .rx_cnt(rx_cnt),
-        .rx_end(rx_end), .rx_good(rx_good), .rx_hr(rx_hr)
-    );
-
-    assign cc_tx     = phy_tx;
-    assign cc1_tx_en = phy_en && attached && !cc2;
-    assign cc2_tx_en = phy_en && attached &&  cc2;
-
     // ------------------------------------------------------------------
     // Message builder: header then data objects, byte tx_idx
     // ------------------------------------------------------------------
+    localparam [1:0] K_ACC = 2'd0, K_REQ = 2'd1, K_SNK = 2'd2, K_NS = 2'd3;
+    reg  [1:0]  tx_kind;
     reg  [2:0]  tx_id;
+    wire [3:0]  tx_n    = (tx_kind == K_REQ) ? 4'd4 : (tx_kind == K_SNK) ? 4'd8 : 4'd0;
     wire [4:0]  tx_type = (tx_kind == K_ACC) ? 5'h03 : (tx_kind == K_REQ) ? 5'h02 :
                           (tx_kind == K_SNK) ? 5'h04 : 5'h10;
     // ext 0 | NDO | MessageID | power role 0 (sink) | rev 10b (3.0) | data role 0 (UFP) | type
     wire [15:0] tx_hdr  = {1'b0, 1'b0, tx_n[3:2], tx_id, 1'b0, 2'b10, 1'b0, tx_type};
     wire [3:0]  tk      = tx_idx - 4'd2;
     wire [31:0] tx_dw   = (tx_kind == K_REQ) ? rdo : tk[2] ? snk_pdo_avs : snk_pdo_5v;
+
+    assign tx_len = 4'd2 + tx_n;
 
     always @(*) begin
         if (tx_idx == 4'd0)      tx_data = tx_hdr[7:0];
@@ -115,7 +76,7 @@ module pd_ctrl #(
     end
 
     // ------------------------------------------------------------------
-    // Receive parse
+    // Receive parse state
     // ------------------------------------------------------------------
     reg [4:0] h_type;
     reg [2:0] h_id, h_ndo;
@@ -132,9 +93,6 @@ module pd_ctrl #(
     wire [5:0] dk       = rx_cnt - 6'd2;                 // data byte index
     wire       caps_msg = !h_ext && (h_type == 5'h01) && (h_ndo != 3'd0);
 
-    // ------------------------------------------------------------------
-    // Main
-    // ------------------------------------------------------------------
     always @(posedge clk) begin
         ev_caps          <= 1'b0;
         ev_accept        <= 1'b0;
@@ -148,49 +106,24 @@ module pd_ctrl #(
         if (rdo_send)      req_p <= 1'b1;
         if (snk_caps_send) snk_p <= 1'b1;
 
-        if (rst) begin
-            attached     <= 1'b0;
-            acnt         <= 5'd0;
-            cc2          <= 1'b0;
-            caps_has_avs <= 1'b0;
-            caps_avs_pos <= 4'd0;
-            caps_i15     <= 10'd0;
-            caps_i20     <= 10'd0;
-            tx_kind      <= K_ACC;
-            tx_id        <= 3'd0;
-            {h_type, h_id, h_ndo, h_ext} <= 12'd0;
-            t_i15        <= 10'd0;
-            t_i20        <= 10'd0;
-            t_pos        <= 3'd0;
-            found        <= 1'b0;
-            rx_id        <= 3'd0;
-            rx_v         <= 1'b0;
-            {req_p, snk_p, acc_p, ns_p} <= 4'b0000;
-        end else if (!attached) begin
-            // VBUS and exactly one CC with Rp, stable for 20 ms
+        if (rst || !attached) begin
             {req_p, snk_p, acc_p, ns_p} <= 4'b0000;
             tx_id <= 3'd0;
             rx_v  <= 1'b0;
-            if (!(sv[1] && (s1[1] ^ s2[1]))) acnt <= 5'd0;
-            else if (tick_1ms) begin
-                acnt <= acnt + 5'd1;
-                if (acnt == 5'd20) begin
-                    attached <= 1'b1;
-                    cc2      <= s2[1];
-                    acnt     <= 5'd0;
-                end
+            if (rst) begin
+                caps_has_avs <= 1'b0;
+                caps_avs_pos <= 4'd0;
+                caps_i15     <= 10'd0;
+                caps_i20     <= 10'd0;
+                tx_kind      <= K_ACC;
+                {h_type, h_id, h_ndo, h_ext} <= 12'd0;
+                t_i15        <= 10'd0;
+                t_i20        <= 10'd0;
+                t_pos        <= 3'd0;
+                found        <= 1'b0;
+                rx_id        <= 3'd0;
             end
         end else begin
-            // ---------------- detach: VBUS low for 2 ms ----------------
-            if (sv[1]) acnt <= 5'd0;
-            else if (tick_1ms) begin
-                acnt <= acnt + 5'd1;
-                if (acnt == 5'd2) begin
-                    attached <= 1'b0;
-                    acnt     <= 5'd0;
-                end
-            end
-
             // ---------------- Hard Reset ----------------
             if (rx_hr || hr_sent) begin
                 if (rx_hr) ev_hard_reset_rx <= 1'b1;
@@ -234,7 +167,7 @@ module pd_ctrl #(
                 end
             end
 
-            // ---------------- receive: complete good packet ----------------
+            // ---------------- receive: complete good message ----------------
             if (rx_end && rx_good && !(h_ctrl && h_type == 5'h01) && !dup) begin
                 rx_id <= h_id;
                 rx_v  <= 1'b1;
@@ -268,5 +201,4 @@ module pd_ctrl #(
             end
         end
     end
-
 endmodule

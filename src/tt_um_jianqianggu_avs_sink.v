@@ -3,21 +3,31 @@
 // tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink
 //
 // Turns a USB-C charger with SPR AVS (e.g. Apple 40 W Dynamic / 60 W max) into
-// an adjustable 10.0-20.0 V, 3 A supply. The whole USB PD stack is on chip
-// (BMC, 4b5b, CRC-32, GoodCRC, retries, Hard Reset); the daughterboard only
-// has a comparator per CC line and a 1.2 V tri-state driver. Sink policy:
+// an adjustable 10.0-20.0 V, 3 A supply. The whole USB PD stack is on chip;
+// the daughterboard only has a comparator per CC line, a 1.2 V tri-state
+// driver, VBUS detection and an eFuse. Sink policy:
 //   5 V default -> AVS 10.0 V with Capability Mismatch (2.65 A offered)
 //   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 10.0 V @ 3.0 A.
-// UP / DOWN then move the voltage in 0.5 V steps. OUT_EN switches the
-// daughterboard's eFuse on only in the 3 A contract and not during steps.
+// UP / DOWN then move the voltage in 0.5 V steps.
 //
-// Display (one digit on uo_out): volts above 10, dp = ".5"
-//   "0" = 10.0 V, "3." = 13.5 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
-//   "E" = output fault (FAULT_N went low), cleared by unplugging or reset
+// Module map (each block is its own file with a documented interface):
+//   tick_1ms      1 ms timebase
+//   ui_buttons    UP / DOWN press pulses
+//   pd_attach     Type-C attach / detach, plug orientation
+//   pd_phy        PHY layer: pd_bmc_rx, pd_rx_framer, pd_tx_framer, pd_bmc_tx
+//                 (with pd_4b5b_enc / pd_4b5b_dec / pd_crc32)
+//   pd_link       protocol rules: GoodCRC, retries, inter-frame gap, Hard Reset
+//   pd_msg        message build / parse, MessageID, AVS APDO search
+//   avs_sink_fsm  sink policy
+//   out_guard     eFuse enable and fault latch
+//   vdisp_1digit  voltage on one 7-segment digit
 //
-// uio: [0] CC1_RX in, [1] CC2_RX in (comparators, high above ~0.55 V),
-//      [2] VBUS_DET in, [3] FAULT_N in, [4] CC_TX out (BMC level),
-//      [5] CC1_TX_EN out, [6] CC2_TX_EN out, [7] OUT_EN out
+// Display (uo_out): volts above 10, dp = ".5": "0" = 10.0 V, "3." = 13.5 V,
+//   "F" = 20.0 V, "-" = 5 V, blank = 0 V, "E" = output fault
+// ui:  [0] UP, [1] DOWN, [2] CC1_RX, [3] CC2_RX (comparators, high above
+//      ~0.55 V), [4] VBUS_DET, [5] FAULT_N
+// uio: all outputs: [0] CC_TX (BMC level), [1] CC1_TX_EN, [2] CC2_TX_EN,
+//      [3] OUT_EN, [4] FULL_3A, [5] ATTACHED, [6] LOAD_STANDBY, [7] FAULT
 
 module tt_um_jianqianggu_avs_sink #(
     parameter integer CLK_HZ = 10_000_000
@@ -34,61 +44,88 @@ module tt_um_jianqianggu_avs_sink #(
 
     wire rst = ~rst_n;
 
-    // ---------------- shared 1 ms tick ----------------
-    localparam integer TPM = (CLK_HZ >= 2000) ? (CLK_HZ / 1000) : 1;
-    localparam integer PW  = (TPM > 1) ? $clog2(TPM) : 1;
+    // ---------------- timebase and buttons ----------------
+    wire tick;
+    tick_1ms #(.CLK_HZ(CLK_HZ)) u_tick (.clk(clk), .rst(rst), .tick(tick));
 
-    reg  [PW-1:0] pre;
-    wire          tick_1ms = (TPM == 1) ? 1'b1 : (pre == TPM - 1);
+    wire p_up, p_dn;
+    ui_buttons u_btn (
+        .clk(clk), .rst(rst), .tick_1ms(tick),
+        .up_in(ui_in[0]), .down_in(ui_in[1]),
+        .up_press(p_up), .down_press(p_dn)
+    );
 
-    always @(posedge clk) begin
-        if (rst || tick_1ms) pre <= {PW{1'b0}};
-        else                 pre <= pre + 1'b1;
-    end
+    // ---------------- Type-C attach ----------------
+    wire attached, cc2;
+    pd_attach u_attach (
+        .clk(clk), .rst(rst), .tick_1ms(tick),
+        .vbus_det(ui_in[4]), .cc1_rx(ui_in[2]), .cc2_rx(ui_in[3]),
+        .attached(attached), .cc2(cc2)
+    );
+    wire pd_rst = rst || !attached;
 
-    // ---------------- buttons: sample every 10 ms ----------------
-    reg  [3:0] smp_cnt;
-    wire       sample = tick_1ms && (smp_cnt == 4'd9);
+    // ---------------- USB PD stack ----------------
+    wire       cc_tx, cc_tx_en;
+    wire       phy_start, phy_hr, phy_done;
+    wire [3:0] phy_len, phy_idx;
+    wire [7:0] phy_data;
+    wire       rx_valid, rx_end, rx_good, rx_hr, quiet;
+    wire [7:0] rx_data;
+    wire [5:0] rx_cnt;
 
-    always @(posedge clk) begin
-        if (rst)           smp_cnt <= 4'd0;
-        else if (tick_1ms) smp_cnt <= (smp_cnt == 4'd9) ? 4'd0 : smp_cnt + 4'd1;
-    end
+    pd_phy #(.CLK_HZ(CLK_HZ)) u_phy (
+        .clk(clk), .rst(pd_rst),
+        .cc_rx(cc2 ? ui_in[3] : ui_in[2]), .cc_tx(cc_tx), .cc_tx_en(cc_tx_en),
+        .tx_start(phy_start), .tx_hard_reset(phy_hr), .tx_len(phy_len),
+        .tx_idx(phy_idx), .tx_data(phy_data), .tx_done(phy_done),
+        .rx_valid(rx_valid), .rx_data(rx_data), .rx_cnt(rx_cnt),
+        .rx_end(rx_end), .rx_good(rx_good), .rx_hr(rx_hr), .quiet(quiet)
+    );
 
-    reg [1:0] sy_up, sy_dn, sy_flt;
-    reg       lv_up, lv_dn;
-    reg       p_up,  p_dn;
+    wire       msg_req, msg_ok, msg_fail, hr_sent, msg_busy;
+    wire [3:0] msg_len, msg_idx;
+    wire [7:0] msg_data;
+    wire       hr_send;
 
-    always @(posedge clk) begin
-        sy_up  <= {sy_up[0],  ui_in[0]};
-        sy_dn  <= {sy_dn[0],  ui_in[1]};
-        sy_flt <= {sy_flt[0], uio_in[3]};
-        p_up   <= 1'b0;
-        p_dn   <= 1'b0;
-        if (rst) begin
-            lv_up <= 1'b0;
-            lv_dn <= 1'b0;
-        end else if (sample) begin
-            lv_up <= sy_up[1];
-            lv_dn <= sy_dn[1];
-            p_up  <= sy_up[1] & ~lv_up;          // press = rising edge
-            p_dn  <= sy_dn[1] & ~lv_dn;
-        end
-    end
+    pd_link #(.CLK_HZ(CLK_HZ), .SOURCE(1'b0)) u_link (
+        .clk(clk), .rst(pd_rst),
+        .tx_req(msg_req), .tx_hr(hr_send && attached), .tx_len(msg_len),
+        .tx_idx(msg_idx), .tx_data(msg_data),
+        .tx_ok(msg_ok), .tx_fail(msg_fail), .hr_sent(hr_sent), .tx_busy(msg_busy),
+        .phy_tx_start(phy_start), .phy_tx_hard_reset(phy_hr), .phy_tx_len(phy_len),
+        .phy_tx_idx(phy_idx), .phy_tx_data(phy_data), .phy_tx_done(phy_done),
+        .rx_valid(rx_valid), .rx_data(rx_data), .rx_cnt(rx_cnt),
+        .rx_end(rx_end), .rx_good(rx_good), .quiet(quiet)
+    );
 
-    // ---------------- sink policy + FUSB302B driver ----------------
-    wire [31:0] rdo, snk_pdo_5v, snk_pdo_avs;
-    wire        rdo_send, hr_send, snk_caps, standby;
-    wire [7:0]  vbus;
-    wire [6:0]  ilim;
-    wire [3:0]  st;
-    wire        attached, ev_caps, ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err, has_avs;
+    wire        ev_caps, ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err, has_avs;
     wire [3:0]  avs_pos;
     wire [9:0]  i15, i20;
-    wire        cc_tx, cc1_tx_en, cc2_tx_en;
+    wire [31:0] rdo, snk_pdo_5v, snk_pdo_avs;
+    wire        rdo_send, snk_caps;
+
+    pd_msg u_msg (
+        .clk(clk), .rst(rst), .attached(attached),
+        .tx_req(msg_req), .tx_len(msg_len), .tx_idx(msg_idx), .tx_data(msg_data),
+        .tx_ok(msg_ok), .tx_fail(msg_fail), .hr_sent(hr_sent), .tx_busy(msg_busy),
+        .rx_valid(rx_valid), .rx_data(rx_data), .rx_cnt(rx_cnt),
+        .rx_end(rx_end), .rx_good(rx_good), .rx_hr(rx_hr),
+        .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
+        .caps_i15(i15), .caps_i20(i20),
+        .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
+        .ev_get_sink_cap(ev_gsc), .ev_hard_reset_rx(ev_hrx), .ev_error(ev_err),
+        .rdo(rdo), .rdo_send(rdo_send), .hard_reset_send(hr_send),
+        .snk_caps_send(snk_caps), .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs)
+    );
+
+    // ---------------- sink policy ----------------
+    wire [7:0] vbus;
+    wire [6:0] ilim;
+    wire [3:0] st;
+    wire       standby;
 
     avs_sink_fsm u_sink (
-        .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
+        .clk(clk), .rst(rst), .tick_1ms(tick),
         .attached(attached),
         .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
         .caps_i15(i15), .caps_i20(i20),
@@ -101,39 +138,26 @@ module tt_um_jianqianggu_avs_sink #(
         .vbus_100mv(vbus), .ilim_50ma(ilim), .load_standby(standby), .state(st)
     );
 
-    pd_ctrl #(.CLK_HZ(CLK_HZ)) u_pd (
-        .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
-        .cc1_rx(uio_in[0]), .cc2_rx(uio_in[1]), .vbus_det(uio_in[2]),
-        .cc_tx(cc_tx), .cc1_tx_en(cc1_tx_en), .cc2_tx_en(cc2_tx_en),
-        .attached(attached),
-        .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
-        .caps_i15(i15), .caps_i20(i20),
-        .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
-        .ev_get_sink_cap(ev_gsc), .ev_hard_reset_rx(ev_hrx), .ev_error(ev_err),
-        .rdo(rdo), .rdo_send(rdo_send), .hard_reset_send(hr_send),
-        .snk_caps_send(snk_caps), .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs)
-    );
-
-    // ---------------- output enable and fault ----------------
+    // ---------------- output switch and display ----------------
     localparam [3:0] ST_AVS_60W = 4'd6;
 
-    reg  fault;
-    wire out_en = attached && (st == ST_AVS_60W) && !standby && !fault;
+    wire out_en, fault;
+    out_guard u_out (
+        .clk(clk), .rst(rst), .attached(attached),
+        .contract_full(st == ST_AVS_60W), .load_standby(standby),
+        .fault_n(ui_in[5]), .out_en(out_en), .fault(fault)
+    );
 
-    always @(posedge clk) begin
-        if (rst || !attached)          fault <= 1'b0;
-        else if (out_en && !sy_flt[1]) fault <= 1'b1;   // eFuse pulled FAULT_N low
-    end
-
-    // ---------------- pins ----------------
     wire [6:0] seg;
     wire       dp;
     vdisp_1digit u_disp (.vbus_100mv(vbus), .fault(fault), .seg(seg), .dp(dp));
 
+    // ---------------- pins ----------------
     assign uo_out  = {dp, seg};
-    assign uio_out = {out_en, cc2_tx_en, cc1_tx_en, cc_tx, 4'b0000};
-    assign uio_oe  = 8'b1111_0000;
+    assign uio_out = {fault, standby, attached, (ilim >= 7'd60), out_en,
+                      cc_tx_en && cc2, cc_tx_en && !cc2, cc_tx};
+    assign uio_oe  = 8'b1111_1111;
 
-    wire _unused = &{ena, uio_in[7:4], ui_in[7:2], ilim, 1'b0};
+    wire _unused = &{ena, uio_in, ui_in[7:6], 1'b0};
 
 endmodule
