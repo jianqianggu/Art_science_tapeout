@@ -7,6 +7,7 @@
 //   decimal point lit              = ".5"
 //   below 10 V (5 V default)       -> "-"
 //   0 V (hard reset / detached)    -> blank
+//   output fault (eFuse tripped)   -> "E"
 //
 // Purely combinational. Segment order is {g,f,e,d,c,b,a}, active high
 // (matches the Tiny Tapeout demo board: uo_out[6:0] = a..g, uo_out[7] = dp).
@@ -15,6 +16,7 @@ module vdisp_1digit #(
     parameter ACTIVE_LOW = 1'b0
 )(
     input  wire [7:0] vbus_100mv,
+    input  wire       fault,
     output wire [6:0] seg,
     output wire       dp
 );
@@ -58,8 +60,9 @@ module vdisp_1digit #(
 
     wire       zero  = (vbus_100mv == 8'd0);
     wire       below = (vbus_100mv < 8'd100);
-    wire [6:0] pat   = zero ? 7'b0000000 : below ? 7'b1000000 : p;
-    wire       dot   = !below && half;
+    wire [6:0] pat   = fault ? 7'b1111001 :            // "E"
+                       zero  ? 7'b0000000 : below ? 7'b1000000 : p;
+    wire       dot   = !fault && !below && half;
 
     assign seg = pat ^ {7{ACTIVE_LOW}};
     assign dp  = dot ^ ACTIVE_LOW;

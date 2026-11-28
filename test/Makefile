@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = tt_um_jianqianggu_avs_sink.v avs_sink_fsm.v fake_source.v vdisp_1digit.v
+PROJECT_SOURCES = tt_um_jianqianggu_avs_sink.v avs_sink_fsm.v fusb302_ctrl.v i2c_master.v vdisp_1digit.v
 
 ifneq ($(GATES),yes)
 
@@ -34,8 +34,8 @@ endif
 # Allow sharing configuration between design and testbench via `include`:
 COMPILE_ARGS 		+= -I$(SRC_DIR)
 
-# Include the testbench sources:
-VERILOG_SOURCES += $(PWD)/tb.v
+# Include the testbench sources (FUSB302B model + charger model):
+VERILOG_SOURCES += $(PWD)/fusb302_model.v $(PWD)/fake_source.v $(PWD)/tb.v
 TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:

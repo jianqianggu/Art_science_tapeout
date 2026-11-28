@@ -9,66 +9,77 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-This is the policy state machine of a USB Power Delivery 3.2 sink that uses SPR AVS
-(Adjustable Voltage Supply). It is written to get the full 3 A out of "40 W dynamic,
-60 W max" chargers. These advertise 2.65 A / 2.0 A at first and only offer 3 A when
-the sink asks for it with the Capability Mismatch bit (USB PD R3.2 section 6.4.2.3).
+This chip turns a USB-C charger that supports USB PD 3.2 SPR AVS (Adjustable
+Voltage Supply) into a bench-style supply: 10.0 V to 20.0 V in 0.5 V steps, at up
+to 3 A. It targets "40 W dynamic, 60 W max" chargers such as Apple's, which offer
+2.65 A / 2.0 A at first and only offer 3 A when the sink asks for it with the
+Capability Mismatch bit (USB PD R3.2 section 6.4.2.3).
 
-The chip has no USB-C PHY. A small built-in charger model plays the other side, so
-the whole negotiation runs on its own after reset:
+The USB PD physical layer (BMC, 4b5b, CRC32, GoodCRC, retries) is done by an
+onsemi FUSB302B on the daughterboard. The chip drives it over I2C (address 0x22,
+400 kHz) and runs the sink policy:
 
-1. The sink starts on the 5 V default contract (display `-`).
-2. The charger sends Source_Capabilities with the 40 W set.
-3. The sink requests AVS 10.0 V at 2.65 A with Capability Mismatch set, then the
-   charger replies Accept and PS_RDY.
-4. The charger asks the sink what it needs (Get_Sink_Cap). The sink answers with a
-   5 V fixed PDO and an SPR AVS APDO asking for 3 A in both ranges (`0xE004B12C`).
-5. Because the sink asked for 3 A, the charger re-advertises 3.0 A, and the sink
-   re-requests 10.0 V at 3.0 A. `FULL_3A` goes high.
+1. Reset and power up the FUSB302B, then wait for VBUS (Status0.VBUSOK).
+2. Measure CC1 and CC2 (BC_LVL) to find the plug orientation, then enable
+   AUTO_CRC and the transmitter on the active CC line.
+3. Poll the FUSB302B, read each received packet from its RX FIFO and parse it
+   as it streams in. In Source_Capabilities it finds the SPR AVS APDO.
+4. Request AVS 10.0 V with Capability Mismatch set (2.65 A offered), wait for
+   Accept and PS_RDY.
+5. Answer the charger's Get_Sink_Cap with 5 V fixed + an SPR AVS APDO asking for
+   3 A in both ranges (`0xE004B12C`). The charger re-offers 3 A and the chip
+   re-requests 10.0 V at 3.0 A. `FULL_3A` and `OUT_EN` go high.
 
 After that, UP and DOWN move the AVS voltage in 0.5 V steps between 10.0 V and
-20.0 V. Each press sends a new Request and waits for Accept and PS_RDY.
+20.0 V. It also handles Soft_Reset (Accept), unsupported messages
+(Not_Supported), failed transmissions and Hard Reset in both directions. If the
+charger offers no AVS, the chip holds 5 V and sends a Hard Reset every 30 s.
 
-The display shows the voltage of the current contract on one digit: the volts above
-10, with the decimal point meaning ".5".
+The display shows the voltage of the current contract on one digit: the volts
+above 10, with the decimal point meaning ".5".
 
 | Voltage | Display |
 |---|---|
-| 5 V (default contract) | `-` |
+| 0 V (no charger) | blank |
+| 5 V (before AVS) | `-` |
 | 10.0 V | `0` |
 | 10.5 V | `0.` |
 | 13.5 V | `3.` |
 | 19.5 V | `9.` |
 | 20.0 V | `F` |
+| output fault | `E` |
 
-`STATE[3:0]` on the bidirectional pins shows the sink state:
-
-| Value | State |
-|---|---|
-| 0 | unattached |
-| 1 | waiting for capabilities |
-| 2 | evaluating capabilities |
-| 3 | waiting for Accept |
-| 4 | waiting for PS_RDY |
-| 5 | AVS below 3 A, upgrade pending |
-| 6 | AVS at 3 A |
-| 7 | hard reset |
-| 8 | no AVS offered (holds 5 V, sends Hard Reset after 30 s) |
-
-`LOAD_STANDBY` is high during large voltage steps, when the load must drop to
-standby current.
+`OUT_EN` turns on the daughterboard's eFuse only in the 3 A AVS contract, and
+turns it off while the voltage is changing (`LOAD_STANDBY`). If the eFuse pulls
+`FAULT_N` low while the output is on, the chip latches a fault: output off and
+`E` on the display until the charger is unplugged or the chip is reset.
 
 ## How to test
 
-1. Set the clock to 10 MHz and press reset. The display shows `-`, then `0` within
-   about half a second, and `FULL_3A` goes high.
-2. Press UP (`ui[0]`) to go up 0.5 V per press, for example `0.` then `1` then `1.`,
-   until `F` (20.0 V).
-3. Press DOWN (`ui[1]`) to go back down, to `0` (10.0 V) at the lowest.
+You need the daughterboard (below) on the bidirectional PMOD.
+
+1. Set the clock to 10 MHz and press reset. Plug in the charger. `ATTACHED` goes
+   high and the display shows `-`, then `0` within about half a second.
+2. `FULL_3A` and `OUT_EN` go high once the charger has re-offered 3 A. The output
+   terminals now carry 10.0 V.
+3. Press UP (`ui[0]`) to go up 0.5 V per press, for example `0.`, `1`, `1.`,
+   until `F` (20.0 V). Press DOWN (`ui[1]`) to go back down to `0` (10.0 V).
 
 The buttons are sampled every 10 ms, so they need no external debouncing.
 
 ## External hardware
 
-None. The demo board's 7-segment display shows the voltage, and buttons or DIP
-switches on `ui[0]` and `ui[1]` act as UP and DOWN.
+A daughterboard on the bidirectional PMOD (`uio`):
+
+- USB-C receptacle (VBUS, GND, CC1, CC2).
+- onsemi FUSB302BMPX (JLCPCB/LCSC C132291) on CC1/CC2 and VBUS, powered from the
+  PMOD 3.3 V, with 4.7 kΩ pull-ups on SCL (`uio[0]`) and SDA (`uio[1]`).
+  INT_N goes to `uio[2]` (not used yet).
+- TVS diode on VBUS rated above 21 V, and no more than 10 µF directly on VBUS.
+- An eFuse or load switch (24 V+, about 3 A limit) from VBUS to the output,
+  enabled by `OUT_EN` (`uio[4]`), with its fault output on `FAULT_N` (`uio[3]`,
+  pulled up).
+- Output terminals for power supply cables.
+
+Only 3.3 V logic and ground cross the PMOD. VBUS (up to 20 V) must never reach
+the Tiny Tapeout board.

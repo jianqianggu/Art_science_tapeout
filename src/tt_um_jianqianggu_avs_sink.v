@@ -1,20 +1,26 @@
 `default_nettype none
 `timescale 1ns/1ps
-// tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink demo
+// tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink
 //
-// Three buttons: up (ui_in[0]), down (ui_in[1]) and reset (rst_n).
-// After reset the built-in fake charger and the sink negotiate on their own:
+// Turns a USB-C charger with SPR AVS (e.g. Apple 40 W Dynamic / 60 W max) into
+// an adjustable 10.0-20.0 V, 3 A supply. A FUSB302B on the daughterboard does
+// the USB PD PHY; this chip drives it over I2C and runs the sink policy:
 //   5 V default -> AVS 10.0 V with Capability Mismatch (2.65 A offered)
-//   -> charger re-advertises 3 A -> AVS 10.0 V @ 3.0 A.
-// Up/down then move the AVS voltage in 0.5 V steps between 10.0 and 20.0 V.
+//   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 10.0 V @ 3.0 A.
+// UP / DOWN then move the voltage in 0.5 V steps. OUT_EN switches the
+// daughterboard's eFuse on only in the 3 A contract and not during steps.
 //
 // Display (one digit on uo_out): volts above 10, dp = ".5"
-//   "0" = 10.0 V, "3." = 13.5 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V
+//   "0" = 10.0 V, "3." = 13.5 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
+//   "E" = output fault (FAULT_N went low), cleared by unplugging or reset
 //
-// uio_out[3:0] = sink state, [4] = load standby, [5] = 3 A contract
+// uio: [0] SCL, [1] SDA (open drain, 4.7k pull-ups on the daughterboard),
+//      [2] INT_N (unused), [3] FAULT_N in, [4] OUT_EN, [5] FULL_3A,
+//      [6] ATTACHED, [7] LOAD_STANDBY
 
 module tt_um_jianqianggu_avs_sink #(
-    parameter integer CLK_HZ = 10_000_000
+    parameter integer CLK_HZ = 10_000_000,
+    parameter integer I2C_HZ = 400_000
 )(
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -49,15 +55,16 @@ module tt_um_jianqianggu_avs_sink #(
         else if (tick_1ms) smp_cnt <= (smp_cnt == 4'd9) ? 4'd0 : smp_cnt + 4'd1;
     end
 
-    reg [1:0] sy_up, sy_dn;
+    reg [1:0] sy_up, sy_dn, sy_flt;
     reg       lv_up, lv_dn;
     reg       p_up,  p_dn;
 
     always @(posedge clk) begin
-        sy_up <= {sy_up[0], ui_in[0]};
-        sy_dn <= {sy_dn[0], ui_in[1]};
-        p_up  <= 1'b0;
-        p_dn  <= 1'b0;
+        sy_up  <= {sy_up[0],  ui_in[0]};
+        sy_dn  <= {sy_dn[0],  ui_in[1]};
+        sy_flt <= {sy_flt[0], uio_in[3]};
+        p_up   <= 1'b0;
+        p_dn   <= 1'b0;
         if (rst) begin
             lv_up <= 1'b0;
             lv_dn <= 1'b0;
@@ -69,53 +76,63 @@ module tt_um_jianqianggu_avs_sink #(
         end
     end
 
-    // ---------------- sink + built-in charger ----------------
-    wire [31:0] rdo;
-    wire        rdo_send, hr_send, standby;
+    // ---------------- sink policy + FUSB302B driver ----------------
+    wire [31:0] rdo, snk_pdo_5v, snk_pdo_avs;
+    wire        rdo_send, hr_send, snk_caps, standby;
     wire [7:0]  vbus;
     wire [6:0]  ilim;
     wire [3:0]  st;
-    wire        ev_caps, ev_acc, ev_rej, ev_rdy, has_avs;
+    wire        attached, ev_caps, ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err, has_avs;
     wire [3:0]  avs_pos;
-    wire [6:0]  i15, i20;
-    wire        get_snk, snk_caps, snk_caps_ext;
-    wire [31:0] snk_pdo_5v, snk_pdo_avs;
-    wire [6:0]  snk_pdp;
-    wire [7:0]  snk_modes;
+    wire [9:0]  i15, i20;
+    wire        scl_low, sda_low;
 
     avs_sink_fsm u_sink (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
-        .attached(1'b1),
+        .attached(attached),
         .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
         .caps_i15(i15), .caps_i20(i20),
-        .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy), .ev_error(1'b0),
+        .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
+        .ev_error(ev_err), .ev_hard_reset_rx(ev_hrx),
         .ev_v_up(p_up), .ev_v_down(p_dn),
-        .ev_get_sink_cap(get_snk), .ev_get_sink_cap_ext(1'b0),
-        .snk_caps_send(snk_caps), .snk_caps_ext_send(snk_caps_ext),
-        .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs),
-        .snk_spr_pdp(snk_pdp), .snk_modes(snk_modes),
+        .ev_get_sink_cap(ev_gsc),
+        .snk_caps_send(snk_caps), .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs),
         .rdo(rdo), .rdo_send(rdo_send), .hard_reset_send(hr_send),
         .vbus_100mv(vbus), .ilim_50ma(ilim), .load_standby(standby), .state(st)
     );
 
-    fake_source u_src (
+    fusb302_ctrl #(.CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ)) u_phy (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
-        .rdo(rdo), .rdo_send(rdo_send), .hard_reset(hr_send),
-        .snk_caps(snk_caps), .snk_pdo_avs(snk_pdo_avs),
-        .ev_caps(ev_caps), .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
-        .ev_get_sink_cap(get_snk),
-        .caps_has_avs(has_avs), .caps_avs_pos(avs_pos), .caps_i15(i15), .caps_i20(i20)
+        .scl_low(scl_low), .sda_low(sda_low), .sda_in(uio_in[1]),
+        .attached(attached),
+        .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
+        .caps_i15(i15), .caps_i20(i20),
+        .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
+        .ev_get_sink_cap(ev_gsc), .ev_hard_reset_rx(ev_hrx), .ev_error(ev_err),
+        .rdo(rdo), .rdo_send(rdo_send), .hard_reset_send(hr_send),
+        .snk_caps_send(snk_caps), .snk_pdo_5v(snk_pdo_5v), .snk_pdo_avs(snk_pdo_avs)
     );
 
-    // ---------------- outputs ----------------
+    // ---------------- output enable and fault ----------------
+    localparam [3:0] ST_AVS_60W = 4'd6;
+
+    reg  fault;
+    wire out_en = attached && (st == ST_AVS_60W) && !standby && !fault;
+
+    always @(posedge clk) begin
+        if (rst || !attached)          fault <= 1'b0;
+        else if (out_en && !sy_flt[1]) fault <= 1'b1;   // eFuse pulled FAULT_N low
+    end
+
+    // ---------------- pins ----------------
     wire [6:0] seg;
     wire       dp;
-    vdisp_1digit u_disp (.vbus_100mv(vbus), .seg(seg), .dp(dp));
+    vdisp_1digit u_disp (.vbus_100mv(vbus), .fault(fault), .seg(seg), .dp(dp));
 
     assign uo_out  = {dp, seg};
-    assign uio_out = {2'b00, (ilim >= 7'd60), standby, st};
-    assign uio_oe  = 8'b0011_1111;
+    assign uio_out = {standby, attached, (ilim >= 7'd60), out_en, 4'b0000};
+    assign uio_oe  = {4'b1111, 2'b00, sda_low, scl_low};   // SCL/SDA: drive low or release
 
-    wire _unused = &{ena, uio_in, ui_in[7:2], snk_caps_ext, snk_pdo_5v, snk_pdp, snk_modes, 1'b0};
+    wire _unused = &{ena, uio_in[7:4], uio_in[2], uio_in[0], ui_in[7:2], 1'b0};
 
 endmodule

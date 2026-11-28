@@ -3,7 +3,7 @@ project:
   title:        "USB PD AVS sink demo"      # Project title
   author:       "Jianqiang"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "USB PD 3.2 SPR AVS sink state machine with a built-in charger model; up/down pick 10.0-20.0 V in 0.5 V steps"      # One line description of what your project does
+  description:  "USB PD 3.2 SPR AVS sink: drives a FUSB302B to turn an AVS USB-C charger into a 10.0-20.0 V, 3 A supply set in 0.5 V steps"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     10000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -19,7 +19,8 @@ project:
   source_files:
     - "tt_um_jianqianggu_avs_sink.v"
     - "avs_sink_fsm.v"
-    - "fake_source.v"
+    - "fusb302_ctrl.v"
+    - "i2c_master.v"
     - "vdisp_1digit.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
@@ -46,14 +47,14 @@ pinout:
   uo[7]: "SEG_DP (.5 V)"
 
   # Bidirectional pins
-  uio[0]: "STATE[0]"
-  uio[1]: "STATE[1]"
-  uio[2]: "STATE[2]"
-  uio[3]: "STATE[3]"
-  uio[4]: "LOAD_STANDBY"
+  uio[0]: "SCL (open drain)"
+  uio[1]: "SDA (open drain)"
+  uio[2]: "INT_N (unused)"
+  uio[3]: "FAULT_N (eFuse, in)"
+  uio[4]: "OUT_EN (eFuse)"
   uio[5]: "FULL_3A"
-  uio[6]: ""
-  uio[7]: ""
+  uio[6]: "ATTACHED"
+  uio[7]: "LOAD_STANDBY"
 
 # Do not change!
 yaml_version: 6

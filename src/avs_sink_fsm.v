@@ -24,7 +24,8 @@
 //   Hard reset            ST_HARD_RESET
 //   (no AVS offered)      ST_NO_AVS       (5 V, Hard Reset after T_RETRY_MS)
 //
-// Units: voltage in 100 mV (100 = 10.0 V), current in 50 mA (60 = 3.0 A).
+// Units: voltage in 100 mV (100 = 10.0 V), request current in 50 mA (60 = 3.0 A),
+// charger AVS currents in 10 mA (as in the SPR AVS APDO, 300 = 3.0 A).
 //
 // Sized for small silicon (Tiny Tapeout): the 1 ms tick comes from outside so
 // it can be shared, the caps_* inputs are level signals holding the latest
@@ -54,24 +55,21 @@ module avs_sink_fsm #(
     input  wire        ev_caps,        // pulse: Source_Capabilities received
     input  wire        caps_has_avs,   // level: latest caps contain an SPR AVS APDO
     input  wire [3:0]  caps_avs_pos,   // level: its object position (1-based)
-    input  wire [6:0]  caps_i15,       // level: 9-15 V max current, 50 mA units
-    input  wire [6:0]  caps_i20,       // level: 15-20 V max current, 50 mA units
+    input  wire [9:0]  caps_i15,       // level: 9-15 V max current, 10 mA units
+    input  wire [9:0]  caps_i20,       // level: 15-20 V max current, 10 mA units
     input  wire        ev_accept,      // pulse: Accept
     input  wire        ev_reject,      // pulse: Reject or Wait
     input  wire        ev_ps_rdy,      // pulse: PS_RDY
-    input  wire        ev_error,       // pulse: protocol error -> Hard Reset
+    input  wire        ev_error,       // pulse: protocol error -> send Hard Reset
+    input  wire        ev_hard_reset_rx, // pulse: charger sent Hard Reset
     input  wire        ev_v_up,        // pulse: application wants +V_STEP
     input  wire        ev_v_down,      // pulse: application wants -V_STEP
     input  wire        ev_get_sink_cap,     // pulse: Get_Sink_Cap received
-    input  wire        ev_get_sink_cap_ext, // pulse: Get_Sink_Cap_Extended received
 
     // What the sink reports about itself (constants, for the message layer)
     output reg         snk_caps_send,       // 1-cycle pulse: send Sink_Capabilities
-    output reg         snk_caps_ext_send,   // 1-cycle pulse: send Sink_Capabilities_Extended
     output wire [31:0] snk_pdo_5v,          // Sink_Capabilities PDO 1: Fixed 5 V
     output wire [31:0] snk_pdo_avs,         // Sink_Capabilities PDO 2: SPR AVS APDO
-    output wire [6:0]  snk_spr_pdp,         // SKEDB SPR Sink Operational / Maximum PDP (W)
-    output wire [7:0]  snk_modes,           // SKEDB Sink Modes
 
     // Outputs
     output wire [31:0] rdo,            // AVS Request Data Object (valid with rdo_send)
@@ -97,7 +95,7 @@ module avs_sink_fsm #(
     localparam [6:0] I_DEFAULT = 7'd10;   // 0.5 A USB default before a contract
 
     // ------------------------------------------------------------------
-    // Sink capabilities (answered to Get_Sink_Cap / Get_Sink_Cap_Extended)
+    // Sink capabilities (answered to Get_Sink_Cap)
     // A charger answering a Capability Mismatch decides what to re-offer
     // from these (6.4.2.3), so they must say 3 A in both AVS ranges.
     // ------------------------------------------------------------------
@@ -109,10 +107,6 @@ module avs_sink_fsm #(
                           10'd100, 10'd300};
     // SPR AVS sink APDO (Table 6.21): 9-15 V and 15-20 V both at I_WANT
     assign snk_pdo_avs = {2'b11, 2'b10, 8'd0, I_WANT_10MA, I_WANT_10MA};
-    // SKEDB: SPR Operational = Maximum PDP = 20 V x I_WANT. With I_WANT in
-    // 50 mA units, 20 V x 50 mA = 1 W, so the value in watts is I_WANT (60 W).
-    assign snk_spr_pdp = I_WANT;
-    assign snk_modes   = 8'b0010_0010;                  // bit 5 AVS, bit 1 VBUS powered
 
     // ------------------------------------------------------------------
     // Millisecond down-counter, just wide enough for the longest timeout
@@ -130,10 +124,10 @@ module avs_sink_fsm #(
 
     // Max AVS current at voltage v (Table 10.2 note 5: at exactly 15.0 V the
     // Sink may use the 20 V current, so take the larger one there).
-    function [6:0] avs_limit;
+    function [9:0] avs_limit;
         input [7:0] v;
-        input [6:0] i15;
-        input [6:0] i20;
+        input [9:0] i15;
+        input [9:0] i20;
         begin
             if (v < 8'd150)       avs_limit = i15;
             else if (v == 8'd150) avs_limit = (i15 > i20) ? i15 : i20;
@@ -152,9 +146,13 @@ module avs_sink_fsm #(
     reg [3:0] stable_state;  // where to return on Reject
     reg       upg_retry;     // AVS_40W: 0 = waiting for new caps, 1 = back-off
 
-    wire [6:0] goal_lim  = avs_limit(v_goal, caps_i15, caps_i20);
-    wire [6:0] goal_i    = (goal_lim < I_WANT) ? goal_lim : I_WANT;
-    wire       goal_cm   = (goal_lim < I_WANT);
+    // Charger limit at the goal voltage, 10 mA units. If it is short of
+    // I_WANT, ask for what is offered (in 50 mA units: x / 5 = x * 205 >> 10,
+    // exact for x < 1024) and set Capability Mismatch.
+    wire [9:0]  goal_lim  = avs_limit(v_goal, caps_i15, caps_i20);
+    wire        goal_cm   = (goal_lim < I_WANT_10MA);
+    wire [17:0] lim_x205  = {8'd0, goal_lim} * 18'd205;
+    wire [6:0]  goal_i    = goal_cm ? lim_x205[16:10] : I_WANT;
     wire [7:0] v_up_sat  = (v_goal + V_STEP > V_MAX) ? V_MAX : v_goal + V_STEP;
     wire [7:0] v_dn_sat  = (v_goal < V_MIN + V_STEP) ? V_MIN : v_goal - V_STEP;
     wire [7:0] dv        = (req_v > vbus_100mv) ? (req_v - vbus_100mv)
@@ -176,8 +174,9 @@ module avs_sink_fsm #(
     endtask
 
     task go_hard_reset;
+        input send;                               // 0: the charger started it
         begin
-            hard_reset_send <= 1'b1;
+            hard_reset_send <= send;
             vbus_100mv      <= 8'd0;
             ilim_50ma       <= 7'd0;
             load_standby    <= 1'b1;
@@ -204,18 +203,12 @@ module avs_sink_fsm #(
     endtask
 
     // ------------------------------------------------------------------
-    // Answer Get_Sink_Cap / Get_Sink_Cap_Extended in any attached state
-    // (except during Hard Reset). Runs beside the main state machine and
-    // does not change the contract.
+    // Answer Get_Sink_Cap in any attached state (except during Hard Reset).
+    // Runs beside the main state machine and does not change the contract.
     // ------------------------------------------------------------------
     always @(posedge clk) begin
-        if (rst || !attached) begin
-            snk_caps_send     <= 1'b0;
-            snk_caps_ext_send <= 1'b0;
-        end else begin
-            snk_caps_send     <= ev_get_sink_cap     && (state != ST_HARD_RESET);
-            snk_caps_ext_send <= ev_get_sink_cap_ext && (state != ST_HARD_RESET);
-        end
+        if (rst || !attached) snk_caps_send <= 1'b0;
+        else                  snk_caps_send <= ev_get_sink_cap && (state != ST_HARD_RESET);
     end
 
     // ------------------------------------------------------------------
@@ -249,8 +242,10 @@ module avs_sink_fsm #(
             load_standby <= 1'b1;
             tmr_run      <= 1'b0;
             v_goal       <= V_TARGET;
+        end else if (ev_hard_reset_rx && state != ST_UNATTACHED) begin
+            go_hard_reset(1'b0);
         end else if (ev_error && state != ST_UNATTACHED && state != ST_HARD_RESET) begin
-            go_hard_reset;
+            go_hard_reset(1'b1);
         end else begin
             case (state)
             ST_UNATTACHED: begin
@@ -263,7 +258,7 @@ module avs_sink_fsm #(
 
             ST_WAIT_CAPS: begin
                 if (ev_caps)          state <= ST_EVAL_CAPS;
-                else if (tmr_expired) go_hard_reset;
+                else if (tmr_expired) go_hard_reset(1'b1);
             end
 
             ST_EVAL_CAPS: begin
@@ -293,7 +288,7 @@ module avs_sink_fsm #(
                     else                           tmr_run <= 1'b0;
                     state     <= stable_state;
                 end else if (tmr_expired) begin
-                    go_hard_reset;
+                    go_hard_reset(1'b1);
                 end
             end
 
@@ -314,7 +309,7 @@ module avs_sink_fsm #(
                         state        <= ST_AVS_60W;
                     end
                 end else if (tmr_expired) begin
-                    go_hard_reset;
+                    go_hard_reset(1'b1);
                 end
             end
 
@@ -343,7 +338,7 @@ module avs_sink_fsm #(
                 // Hold the 5 V default contract; re-evaluate on new caps,
                 // otherwise Hard Reset when the shared timer runs out
                 if (ev_caps)          state <= ST_EVAL_CAPS;
-                else if (tmr_expired) go_hard_reset;
+                else if (tmr_expired) go_hard_reset(1'b1);
             end
 
             ST_HARD_RESET: begin
