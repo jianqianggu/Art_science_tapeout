@@ -3,8 +3,9 @@
 // tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink
 //
 // Turns a USB-C charger with SPR AVS (e.g. Apple 40 W Dynamic / 60 W max) into
-// an adjustable 10.0-20.0 V, 3 A supply. A FUSB302B on the daughterboard does
-// the USB PD PHY; this chip drives it over I2C and runs the sink policy:
+// an adjustable 10.0-20.0 V, 3 A supply. The whole USB PD stack is on chip
+// (BMC, 4b5b, CRC-32, GoodCRC, retries, Hard Reset); the daughterboard only
+// has a comparator per CC line and a 1.2 V tri-state driver. Sink policy:
 //   5 V default -> AVS 10.0 V with Capability Mismatch (2.65 A offered)
 //   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 10.0 V @ 3.0 A.
 // UP / DOWN then move the voltage in 0.5 V steps. OUT_EN switches the
@@ -14,13 +15,12 @@
 //   "0" = 10.0 V, "3." = 13.5 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
 //   "E" = output fault (FAULT_N went low), cleared by unplugging or reset
 //
-// uio: [0] SCL, [1] SDA (open drain, 4.7k pull-ups on the daughterboard),
-//      [2] INT_N (unused), [3] FAULT_N in, [4] OUT_EN, [5] FULL_3A,
-//      [6] ATTACHED, [7] LOAD_STANDBY
+// uio: [0] CC1_RX in, [1] CC2_RX in (comparators, high above ~0.55 V),
+//      [2] VBUS_DET in, [3] FAULT_N in, [4] CC_TX out (BMC level),
+//      [5] CC1_TX_EN out, [6] CC2_TX_EN out, [7] OUT_EN out
 
 module tt_um_jianqianggu_avs_sink #(
-    parameter integer CLK_HZ = 10_000_000,
-    parameter integer I2C_HZ = 400_000
+    parameter integer CLK_HZ = 10_000_000
 )(
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -85,7 +85,7 @@ module tt_um_jianqianggu_avs_sink #(
     wire        attached, ev_caps, ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err, has_avs;
     wire [3:0]  avs_pos;
     wire [9:0]  i15, i20;
-    wire        scl_low, sda_low;
+    wire        cc_tx, cc1_tx_en, cc2_tx_en;
 
     avs_sink_fsm u_sink (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
@@ -101,9 +101,10 @@ module tt_um_jianqianggu_avs_sink #(
         .vbus_100mv(vbus), .ilim_50ma(ilim), .load_standby(standby), .state(st)
     );
 
-    fusb302_ctrl #(.CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ)) u_phy (
+    pd_ctrl #(.CLK_HZ(CLK_HZ)) u_pd (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
-        .scl_low(scl_low), .sda_low(sda_low), .sda_in(uio_in[1]),
+        .cc1_rx(uio_in[0]), .cc2_rx(uio_in[1]), .vbus_det(uio_in[2]),
+        .cc_tx(cc_tx), .cc1_tx_en(cc1_tx_en), .cc2_tx_en(cc2_tx_en),
         .attached(attached),
         .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
         .caps_i15(i15), .caps_i20(i20),
@@ -130,9 +131,9 @@ module tt_um_jianqianggu_avs_sink #(
     vdisp_1digit u_disp (.vbus_100mv(vbus), .fault(fault), .seg(seg), .dp(dp));
 
     assign uo_out  = {dp, seg};
-    assign uio_out = {standby, attached, (ilim >= 7'd60), out_en, 4'b0000};
-    assign uio_oe  = {4'b1111, 2'b00, sda_low, scl_low};   // SCL/SDA: drive low or release
+    assign uio_out = {out_en, cc2_tx_en, cc1_tx_en, cc_tx, 4'b0000};
+    assign uio_oe  = 8'b1111_0000;
 
-    wire _unused = &{ena, uio_in[7:4], uio_in[2], uio_in[0], ui_in[7:2], 1'b0};
+    wire _unused = &{ena, uio_in[7:4], ui_in[7:2], ilim, 1'b0};
 
 endmodule
