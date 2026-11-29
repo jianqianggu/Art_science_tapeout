@@ -1,7 +1,7 @@
 `default_nettype none
 `timescale 1ns / 1ps
 // fusb302_model.v - TESTBENCH ONLY behavioral model of an onsemi FUSB302B
-// plus the USB-C charger behind it.
+// plus the EPR USB-C charger behind it.
 //
 // I2C side: slave at 0x22, auto-increment except at FIFOs (0x43), read-clear
 // interrupt registers, Status0 VBUSOK / BC_LVL, Status1 RX_EMPTY, RX FIFO
@@ -9,9 +9,16 @@
 // to the TX FIFO is "sent" when TXON (0xA1) arrives: I_TXSENT is set, unless
 // fail_tx is set, in which case I_RETRYFAIL is set.
 //
-// Charger side: fake_source (the charger's policy) is driven through the
-// src_* ports. Its events become packets in the RX FIFO, and the sink's
-// Request / Sink_Capabilities packets are handed back to it.
+// Charger side: a 140 W EPR charger like the Apple 140 W adapter:
+//   SPR caps: 5 V 3 A (EPR Mode capable), 9 V 3 A, 15 V 3 A, 20 V 5 A,
+//   EPR caps: those + 28 V 5 A fixed (position 8) + EPR AVS 15-28 V 140 W (9),
+//   sent as 2 chunks (36 bytes); chunk 1 only after the sink's Chunk Request.
+// It answers Request / EPR_Mode / EPR_Request / EPR_KeepAlive, checks them
+// against the PD R3.2 rules, and Hard Resets if the sink stays silent for
+// more than tSourceEPRKeepAlive (875 ms) in EPR Mode.
+// Test knobs: epr_fail (EPR_Mode Enter Failed: cable not EPR capable),
+// add36 (an extra 36 V fixed PDO, so the EPR AVS APDO moves to position 10),
+// avs_pdo (the EPR AVS APDO).
 //
 // The model also checks the sink's packets (framing tokens, header revision,
 // power role, MessageID sequence, TXCC on the right CC) and counts errors.
@@ -24,21 +31,7 @@ module fusb302_model #(
     input  wire        sda,
     output reg         sda_low,           // model pulls SDA low
 
-    input  wire        cc1_active,        // 1: charger's Rp on CC1, 0: on CC2
-
-    // charger policy (fake_source)
-    output reg         src_rst,           // charger Hard Reset / restart
-    output reg  [31:0] src_rdo,
-    output reg         src_rdo_send,
-    output reg         src_snk_caps,
-    output reg  [31:0] src_snk_avs,
-    input  wire        ev_caps,
-    input  wire        ev_accept,
-    input  wire        ev_reject,
-    input  wire        ev_ps_rdy,
-    input  wire        ev_get_sink_cap,
-    input  wire [6:0]  caps_i15,          // 50 mA units
-    input  wire [6:0]  caps_i20
+    input  wire        cc1_active         // 1: charger's Rp on CC1, 0: on CC2
 );
 
     // ------------------------------------------------------------------
@@ -47,11 +40,16 @@ module fusb302_model #(
     reg        vbus = 1'b1;              // VBUSOK
     reg        fail_tx = 1'b0;           // answer the next TX with I_RETRYFAIL
     reg        verbose = 1'b0;           // log every packet
+    reg        epr_fail = 1'b0;          // refuse EPR Mode (Enter Failed, cable)
+    reg        add36 = 1'b0;             // also offer 36 V fixed
+    reg [31:0] avs_pdo = 32'hD230968C;   // EPR AVS 15-28 V, 140 W
     integer    errors = 0;
-    integer    n_tx = 0, n_req = 0, n_snk = 0, n_acc = 0, n_ns = 0, n_hr_sent = 0;
+    integer    n_tx = 0, n_req = 0, n_ereq = 0, n_snk = 0, n_acc = 0, n_ns = 0;
+    integer    n_hr_sent = 0, n_enter = 0, n_crq = 0, n_ka = 0, n_ka_timeout = 0;
     reg [4:0]  last_tx_type;
     reg [2:0]  last_tx_id;
     reg [31:0] last_rdo;
+    reg        epr_mode = 1'b0;          // charger is in EPR Mode
     integer    exp_id = 0;
 
     // ------------------------------------------------------------------
@@ -79,8 +77,6 @@ module fusb302_model #(
     initial begin
         reg_defaults;
         sda_low = 1'b0;
-        src_rst = 1'b0; src_rdo_send = 1'b0; src_snk_caps = 1'b0;
-        src_rdo = 0; src_snk_avs = 0;
     end
 
     wire meas_cc1 = regs[8'h02][2];
@@ -90,63 +86,166 @@ module fusb302_model #(
 
     task rx_push; input [7:0] b; begin rxq[rxt[7:0]] = b; rxt = rxt + 1; end endtask
 
-    // A packet from the charger: token, header, data objects, 4 CRC bytes
-    task rx_packet;
+    task rx_header;
+        input        ext;
         input [4:0]  mtype;
         input [2:0]  ndo;
-        input [31:0] d0, d1, d2, d3, d4;
         reg   [15:0] h;
-        reg   [31:0] dw;
-        integer      k, b;
         begin
-            // ext 0 | NDO | MessageID | power role 1 (source) | rev 10b | data role 1 (DFP) | type
-            h = {1'b0, ndo, src_id, 1'b1, 2'b10, 1'b1, mtype};
-            if (verbose) $display("%0t MODEL rx -> sink: type %02h ndo %0d id %0d", $time, mtype, ndo, src_id);
+            // ext | NDO | MessageID | power role 1 (source) | rev 10b | data role 1 (DFP) | type
+            h = {ext, ndo, src_id, 1'b1, 2'b10, 1'b1, mtype};
+            if (verbose) $display("%0t MODEL rx -> sink: %s type %02h ndo %0d id %0d",
+                                  $time, ext ? "ext" : "   ", mtype, ndo, src_id);
             src_id = src_id + 3'd1;
             rx_push(8'hE0);
             rx_push(h[7:0]);
             rx_push(h[15:8]);
+        end
+    endtask
+
+    task rx_crc; integer b; begin for (b = 0; b < 4; b = b + 1) rx_push(8'hA5); end endtask
+
+    // A control or data packet from the charger
+    task rx_packet;
+        input [4:0]  mtype;
+        input [2:0]  ndo;
+        input [31:0] d0, d1, d2, d3, d4;
+        reg   [31:0] dw;
+        integer      k, b;
+        begin
+            rx_header(1'b0, mtype, ndo);
             for (k = 0; k < ndo; k = k + 1) begin
                 dw = (k == 0) ? d0 : (k == 1) ? d1 : (k == 2) ? d2 : (k == 3) ? d3 : d4;
                 for (b = 0; b < 4; b = b + 1) rx_push(dw[8*b +: 8]);
             end
-            for (b = 0; b < 4; b = b + 1) rx_push(8'hA5);
+            rx_crc;
         end
     endtask
 
-    // Source_Capabilities like the Apple 40 W Dynamic adapter:
-    // 5 V 3 A, 9 V 3 A, 15 V 2.67 A, 20 V 2 A fixed, then SPR AVS (position 5)
+    // ------------------------------------------------------------------
+    // Charger policy
+    // ------------------------------------------------------------------
+    localparam [31:0] P5 = 32'h0081912C, P9 = 32'h0002D12C, P15 = 32'h0004B12C,
+                      P20 = 32'h000641F4, P28 = 32'h0008C1F4, P36 = 32'h000B4185;
+
     task rx_source_caps;
-        reg [9:0] a15, a20;
+        rx_packet(5'h01, 3'd4, P5, P9, P15, P20, 0);
+    endtask
+
+    // EPR_Source_Capabilities as bytes: 7 SPR slots, then 28 V (36 V), EPR AVS
+    reg [7:0] ecap [0:63];
+    integer   ecap_len;
+    reg [3:0] avs_pos;
+    task build_epr_caps;
+        integer k, b, n;
+        reg [31:0] w;
         begin
-            a15 = caps_i15 * 5;
-            a20 = caps_i20 * 5;
-            rx_packet(5'h01, 3'd5,
-                      {12'h000, 10'd100, 10'd300},
-                      {12'h000, 10'd180, 10'd300},
-                      {12'h000, 10'd300, 10'd267},
-                      {12'h000, 10'd400, 10'd200},
-                      {2'b11, 2'b10, 8'h00, a15, a20});
+            n = add36 ? 10 : 9;
+            avs_pos = n;
+            for (k = 0; k < n; k = k + 1) begin
+                case (k)
+                    0: w = P5;  1: w = P9;  2: w = P15;  3: w = P20;
+                    7: w = P28;
+                    8: w = add36 ? P36 : avs_pdo;
+                    9: w = avs_pdo;
+                    default: w = 32'h0;
+                endcase
+                for (b = 0; b < 4; b = b + 1) ecap[4 * k + b] = w[8*b +: 8];
+            end
+            ecap_len = 4 * n;
         end
     endtask
 
-    // Events from the charger policy become packets in the sink's RX FIFO
-    always @(posedge clk) begin
-        if (ev_caps)         rx_source_caps;
-        if (ev_accept)       rx_packet(5'h03, 3'd0, 0, 0, 0, 0, 0);
-        if (ev_reject)       rx_packet(5'h04, 3'd0, 0, 0, 0, 0, 0);
-        if (ev_ps_rdy)       rx_packet(5'h06, 3'd0, 0, 0, 0, 0, 0);
-        if (ev_get_sink_cap) rx_packet(5'h08, 3'd0, 0, 0, 0, 0, 0);
-    end
+    // One chunk of EPR_Source_Capabilities (26 bytes per chunk)
+    task rx_epr_caps_chunk;
+        input integer c;
+        integer k, n, ndo;
+        reg [15:0] xh;
+        begin
+            n   = ecap_len - 26 * c;
+            if (n > 26) n = 26;
+            ndo = (2 + n + 3) / 4;
+            xh  = {1'b1, c[3:0], 1'b0, 1'b0, ecap_len[8:0]};   // Chunked, chunk c, size
+            rx_header(1'b1, 5'h11, ndo[2:0]);
+            rx_push(xh[7:0]);
+            rx_push(xh[15:8]);
+            for (k = 0; k < 4 * ndo - 2; k = k + 1)
+                rx_push((k < n) ? ecap[26 * c + k] : 8'h00);
+            rx_crc;
+        end
+    endtask
 
-    // One-cycle pulses towards the charger policy. Requests are toggles, so a
-    // request made from any process at any time cannot be lost to a race.
-    reg t_rdo = 0, t_snk = 0, t_rst = 0;
-    reg a_rdo = 0, a_snk = 0, a_rst = 0;
+    // Actions, one pending at a time, run act_ms after they are scheduled
+    localparam A_NONE = 0, A_CAPS = 1, A_ACCEPT = 2, A_PS_RDY = 3, A_REJECT = 4,
+               A_EPR_ACK = 5, A_EPR_DONE = 6, A_ECAPS = 7;
+    integer act = A_CAPS, act_ms = 150;
+    integer ps_ms = 40;
+    integer ka_ms = 0;              // ms since the sink's last message, in EPR Mode
+    reg     spr_epr_rdo = 1'b0;     // SPR contract has the EPR capable bit
+    reg     contract = 1'b0;
+
+    task schedule; input integer a; input integer ms; begin act = a; act_ms = ms; end endtask
+
+    integer tcnt = 0;
     always @(posedge clk) begin
-        src_rdo_send <= (t_rdo != a_rdo);  a_rdo <= t_rdo;
-        src_snk_caps <= (t_snk != a_snk);  a_snk <= t_snk;
-        src_rst      <= (t_rst != a_rst);  a_rst <= t_rst;
+        tcnt = tcnt + 1;
+        if (tcnt >= CLK_HZ / 1000) begin              // 1 ms
+            tcnt = 0;
+            if (epr_mode && vbus) begin
+                ka_ms = ka_ms + 1;
+                if (ka_ms > 875) begin
+                    n_ka_timeout = n_ka_timeout + 1;
+                    $display("%0t MODEL: no message from the sink for %0d ms in EPR Mode -> Hard Reset", $time, ka_ms);
+                    charger_hard_reset(1'b0);
+                end
+            end
+            if (act != A_NONE) begin
+                if (act_ms > 0) act_ms = act_ms - 1;
+                else begin
+                    case (act)
+                        A_CAPS: begin
+                            rx_source_caps;
+                            schedule(contract ? A_NONE : A_CAPS, 150);   // repeat until a Request
+                        end
+                        A_ACCEPT: begin
+                            rx_packet(5'h03, 3'd0, 0, 0, 0, 0, 0);
+                            schedule(A_PS_RDY, ps_ms);
+                        end
+                        A_PS_RDY: begin
+                            rx_packet(5'h06, 3'd0, 0, 0, 0, 0, 0);
+                            contract = 1'b1;
+                            ka_ms = 0;
+                            schedule(A_NONE, 0);
+                        end
+                        A_REJECT: begin
+                            rx_packet(5'h04, 3'd0, 0, 0, 0, 0, 0);
+                            schedule(A_NONE, 0);
+                        end
+                        A_EPR_ACK: begin
+                            rx_packet(5'h0A, 3'd1, 32'h02000000, 0, 0, 0, 0);
+                            schedule(A_EPR_DONE, 30);
+                        end
+                        A_EPR_DONE: begin
+                            if (epr_fail) begin
+                                rx_packet(5'h0A, 3'd1, 32'h04010000, 0, 0, 0, 0);   // Failed: cable
+                                schedule(A_NONE, 0);
+                            end else begin
+                                rx_packet(5'h0A, 3'd1, 32'h03000000, 0, 0, 0, 0);   // Succeeded
+                                epr_mode = 1'b1;
+                                ka_ms = 0;
+                                schedule(A_ECAPS, 10);
+                            end
+                        end
+                        A_ECAPS: begin
+                            build_epr_caps;
+                            rx_epr_caps_chunk(0);
+                            schedule(A_NONE, 0);
+                        end
+                        default: schedule(A_NONE, 0);
+                    endcase
+                end
+            end
+        end
     end
 
     // VBUS: on for 5 ms after the Hard Reset, off for 30 ms, then back
@@ -161,7 +260,7 @@ module fusb302_model #(
     end
 
     // Charger-side Hard Reset (sent by the sink, or started by the TB):
-    // VBUS off for 30 ms, then back, policy restarts and re-sends caps.
+    // VBUS off for 30 ms, then back; the policy restarts and re-sends caps.
     task charger_hard_reset;
         input from_sink;
         begin
@@ -169,11 +268,86 @@ module fusb302_model #(
             rxh = rxt;                                       // drop pending RX
             src_id = 0;
             exp_id = 0;
-            t_rst = ~t_rst;
+            epr_mode = 1'b0;
+            contract = 1'b0;
+            spr_epr_rdo = 1'b0;
             hr_cnt = HR_CYCLES;
+            schedule(A_CAPS, 185);
         end
     endtask
 
+    function integer min5a;            // EPR AVS current limit at v25 (25 mV units), 50 mA units
+        input [11:0] v25;
+        integer i;
+        begin
+            i = (avs_pdo[7:0] * 1000 * 20) / (v25 * 25);   // PDP / V
+            min5a = (i > 100) ? 100 : i;
+        end
+    endfunction
+
+    // The sink's packet, after the framing checks: what the charger does with it
+    task charger_rx;
+        input [15:0] h;
+        input [31:0] d0, d1;
+        reg   [2:0]  nd;
+        begin
+            nd = h[14:12];
+            ka_ms = 0;
+            if (h[15]) begin                                             // extended
+                if (h[4:0] == 5'h11 && nd == 3'd1 && d0[15:0] == 16'h8C00) begin   // Chunk Request 1
+                    n_crq = n_crq + 1;
+                    rx_epr_caps_chunk(1);
+                end else if (h[4:0] == 5'h10 && nd == 3'd1 && d0 == 32'h00038002) begin   // EPR_KeepAlive
+                    n_ka = n_ka + 1;
+                    if (!epr_mode) begin errors = errors + 1; $display("MODEL FAIL: EPR_KeepAlive outside EPR Mode"); end
+                    rx_header(1'b1, 5'h10, 3'd1);                                // EPR_KeepAlive_Ack
+                    rx_push(8'h02); rx_push(8'h80); rx_push(8'h04); rx_push(8'h00);
+                    rx_crc;
+                end else begin
+                    errors = errors + 1;
+                    $display("MODEL FAIL: unexpected extended message %04h %08h", h, d0);
+                end
+            end else if (nd == 3'd1 && h[4:0] == 5'h02) begin            // Request
+                n_req = n_req + 1; last_rdo = d0;
+                if (epr_mode) begin errors = errors + 1; $display("MODEL FAIL: SPR Request in EPR Mode"); end
+                if (d0[31:28] != 4'd1 || d0[19:10] > 10'd300 || d0[9:0] > 10'd300) begin
+                    $display("MODEL: invalid Request %08h -> Reject", d0);
+                    schedule(A_REJECT, 2);
+                end else begin
+                    spr_epr_rdo = d0[22];
+                    schedule(A_ACCEPT, 2);
+                end
+            end else if (nd == 3'd1 && h[4:0] == 5'h0A) begin            // EPR_Mode
+                n_enter = n_enter + 1;
+                if (d0 != 32'h018C0000 || !contract || !spr_epr_rdo || epr_mode) begin
+                    errors = errors + 1;
+                    $display("MODEL FAIL: EPR_Mode %08h (contract %b, EPR RDO %b)", d0, contract, spr_epr_rdo);
+                end
+                schedule(A_EPR_ACK, 5);
+            end else if (nd == 3'd2 && h[4:0] == 5'h09) begin            // EPR_Request
+                n_ereq = n_ereq + 1; last_rdo = d0;
+                if (!epr_mode || d0[31:28] != avs_pos || d1 != avs_pdo || !d0[22] ||
+                    d0[20:9] < 12'd600 || d0[20:9] > 12'd1120 || d0[10:9] != 2'b00 ||
+                    d0[6:0] > min5a(d0[20:9])) begin
+                    errors = errors + 1;
+                    $display("MODEL FAIL: EPR_Request %08h %08h (EPR Mode %b) -> Reject", d0, d1, epr_mode);
+                    schedule(A_REJECT, 2);
+                end else
+                    schedule(A_ACCEPT, 2);
+            end else if (nd == 3'd1 && h[4:0] == 5'h04) begin            // Sink_Capabilities
+                n_snk = n_snk + 1;
+                if (d0 != 32'h1001912C) begin
+                    errors = errors + 1;
+                    $display("MODEL FAIL: Sink_Capabilities %08h", d0);
+                end
+            end else if (nd == 3'd0 && h[4:0] == 5'h03) n_acc = n_acc + 1;
+            else if (nd == 3'd0 && h[4:0] == 5'h10)     n_ns  = n_ns + 1;
+            else begin
+                errors = errors + 1;
+                $display("MODEL FAIL: unexpected message %04h", h);
+            end
+        end
+    endtask
 
     // The sink wrote TXON: check and deliver the packet in txq
     task tx_packet;
@@ -214,16 +388,7 @@ module fusb302_model #(
             end else begin
                 inta = inta | 8'h04;                          // I_TXSENT
                 exp_id = exp_id + 1;
-                if (h[14:12] == 3'd1 && h[4:0] == 5'h02) begin  // Request
-                    n_req = n_req + 1; last_rdo = d0; src_rdo = d0; t_rdo = ~t_rdo;
-                end else if (h[14:12] == 3'd2 && h[4:0] == 5'h04) begin  // Sink_Capabilities
-                    n_snk = n_snk + 1; src_snk_avs = d1; t_snk = ~t_snk;
-                    if (d0 != 32'h1001912C || d1 != 32'hE004B12C) begin
-                        errors = errors + 1;
-                        $display("MODEL FAIL: Sink_Capabilities %08h %08h", d0, d1);
-                    end
-                end else if (h[14:12] == 3'd0 && h[4:0] == 5'h03) n_acc = n_acc + 1;
-                else if (h[14:12] == 3'd0 && h[4:0] == 5'h10)  n_ns  = n_ns + 1;
+                charger_rx(h, d0, d1);
             end
         end
     endtask

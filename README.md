@@ -1,16 +1,20 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# USB PD AVS sink: a USB-C charger as a 9-20 V bench supply
+# USB PD EPR AVS sink: a 140 W USB-C charger as a 15-28 V bench supply
 
 A Tiny Tapeout chip (GF180, one 1x1 tile) that turns a USB-C charger with
-**USB PD 3.2 SPR AVS** (Adjustable Voltage Supply) into an adjustable supply:
-**9.0 V to 20.0 V in 0.5 V steps, up to 3 A** (the whole SPR AVS range), set with two buttons and shown on
-the demo board's 7-segment display.
+**USB PD 3.2 EPR AVS** (Extended Power Range Adjustable Voltage Supply) into an
+adjustable supply: **15.0 V to 28.0 V in 0.5 V steps, up to 5 A**, set with two
+buttons and shown on the demo board's 7-segment display.
 
-It is written for "40 W dynamic, 60 W max" chargers such as Apple's 40 W Dynamic
-Power Adapter (A3365). These first offer only 2.65 A / 2.0 A on their AVS ranges
-and offer 3 A once the sink asks for it with the Capability Mismatch bit
-(USB PD R3.2 section 6.4.2.3). The chip does exactly that.
+It is written for chargers whose adjustable range is EPR AVS only, such as
+Apple's 140 W USB-C Power Adapter (EPR AVS 15-28 V, 140 W). EPR needs more than
+a Request: the chip enters EPR Mode, reassembles the chunked
+EPR_Source_Capabilities, sends EPR_Request with a copy of the APDO, and keeps the
+EPR contract alive with EPR_KeepAlive.
+
+This is the `epr-1x1` branch. The SPR AVS chip (9.0-20.0 V, 3 A, for chargers
+such as the Apple 40 W Dynamic) is on `main`; both use the same daughterboard.
 
 - Datasheet page for the shuttle: [docs/info.md](docs/info.md)
 - Daughterboard specification: [docs/daughterboard.md](docs/daughterboard.md)
@@ -31,23 +35,25 @@ and offer 3 A once the sink asks for it with the Capability Mismatch bit
 
 ```mermaid
 sequenceDiagram
-    participant C as Charger (SPR AVS)
+    participant C as Charger (EPR AVS)
     participant F as FUSB302B (daughterboard)
     participant S as Chip (this design)
     C->>F: VBUS 5 V, Rp on CC
     S->>F: I2C: reset, power up, measure CC1/CC2, AUTO_CRC on the active CC
-    C->>F: Source_Capabilities (AVS 9-15 V 2.65 A, 15-20 V 2.0 A)
+    C->>F: Source_Capabilities (5 V PDO: EPR Mode capable)
     F->>S: RX FIFO (FUSB302B already sent GoodCRC)
-    S->>F: Request: AVS 9.0 V, 2.0 A, Capability Mismatch
-    F->>C: Request
-    C->>F: Accept, then PS_RDY (VBUS = 9.0 V)
-    C->>F: Get_Sink_Cap
-    S->>F: Sink_Capabilities: 5 V fixed + AVS APDO asking 3 A (0xE004B12C)
-    C->>F: Source_Capabilities (AVS 3.0 A / 3.0 A)
-    S->>F: Request: AVS 9.0 V, 3.0 A
-    C->>F: Accept, PS_RDY
-    Note over S: FULL_3A and OUT_EN high: output on
-    Note over S: UP / DOWN: Request the next 0.5 V step
+    S->>F: Request: fixed 5 V, EPR capable (0x10419064)
+    C->>F: Accept, PS_RDY (SPR contract, 5 V)
+    S->>F: EPR_Mode: Enter, 140 W (0x018C0000)
+    C->>F: EPR_Mode: Enter Acknowledged, then Enter Succeeded
+    C->>F: EPR_Source_Capabilities chunk 0 (26 of 36 bytes)
+    S->>F: Chunk Request (chunk 1)
+    C->>F: EPR_Source_Capabilities chunk 1 (28 V fixed, EPR AVS 15-28 V 140 W)
+    S->>F: EPR_Request: 15.0 V, 5 A (0x9044B064) + APDO copy
+    C->>F: Accept, PS_RDY (VBUS = 15.0 V)
+    Note over S: FULL_5A and OUT_EN high: output on
+    S->>F: EPR_KeepAlive every 300 ms (charger answers EPR_KeepAlive_Ack)
+    Note over S: UP / DOWN: EPR_Request the next 0.5 V step
 ```
 
 ## Roles and responsibilities
@@ -56,9 +62,9 @@ sequenceDiagram
 |---|---|---|
 | **Chip** (`tt_um_jianqianggu_avs_sink`) | sink policy (what to request and when), PD message building and parsing, MessageID counter, FUSB302B setup and polling over I2C, timeouts and Hard Reset decisions, button handling, display, `OUT_EN` and fault latch | anything analog; CC signalling; current limiting |
 | **FUSB302B** (daughterboard) | Rd terminations on CC1/CC2, BMC encode/decode, 4b5b, CRC-32, automatic GoodCRC, retries, VBUS detection, TX/RX FIFOs | message content (AVS is just data to it) |
-| **Daughterboard protection and power path** | TPD4S480 (CC short-to-VBUS protection, VBUS divider for the FUSB302B), TVS, input/output capacitance limits, the eFuse (current limit 2.9 A, switching on `OUT_EN`, `FAULT_N`), output terminals; sized for 5 A and 28 V so it is EPR-ready | deciding the voltage |
+| **Daughterboard protection and power path** | TPD4S480 (CC short-to-VBUS protection, VBUS divider for the FUSB302B), TVS, input/output capacitance limits, the eFuse (current limit 5.5 A, switching on `OUT_EN`, `FAULT_N`), output terminals; sized for 5 A and 28 V | deciding the voltage |
 | **Tiny Tapeout demo board** | 10 MHz clock, reset, 3.3 V supply, UP/DOWN inputs (`ui[0]`, `ui[1]`), 7-segment display (`uo_out`) | |
-| **Charger** | the actual voltage and current, its own over-current protection | |
+| **Charger** | the actual voltage and current, checking the cable's e-marker before EPR Mode, its own over-current protection | |
 
 Interface between chip and daughterboard (all 3.3 V, one PMOD on `uio`):
 
@@ -68,10 +74,10 @@ Interface between chip and daughterboard (all 3.3 V, one PMOD on `uio`):
 | SDA | uio[1] | both, open drain | I2C data; FUSB302B address 0x22 |
 | INT_N | uio[2] | FUSB302B, open drain | interrupt; not used (the chip polls) |
 | FAULT_N | uio[3] | eFuse and TPD4S480 FLT, open drain | low = over-current, or a CC over-voltage event; latched by the chip while the output is on |
-| OUT_EN | uio[4] | chip | high = connect VBUS to the output: only in the 3 A AVS contract and not during the first 5 V to AVS transition |
-| FULL_3A | uio[5] | chip | contract is at 3 A |
+| OUT_EN | uio[4] | chip | high = connect VBUS to the output: only in the EPR AVS contract and not during the 5 V to 15 V transition |
+| FULL_5A | uio[5] | chip | EPR AVS contract is at 5 A (charger PDP 140 W or more) |
 | ATTACHED | uio[6] | chip | FUSB302B configured, VBUS present |
-| LOAD_STANDBY | uio[7] | chip | voltage transition into AVS in progress (load must stay under 500 mA) |
+| LOAD_STANDBY | uio[7] | chip | voltage transition from 5 V into EPR AVS in progress (load must stay under 500 mA) |
 
 Full electrical requirements, BOM and layout rules: [docs/daughterboard.md](docs/daughterboard.md).
 
@@ -90,11 +96,11 @@ flowchart TB
     BTN["UP / DOWN<br/>ui[0], ui[1]"] --> TICK
     TICK -->|"press pulses, 10 ms tick"| FSM
     TICK -->|"1 ms tick"| DRV
-    DRV -->|"events: caps, Accept, Reject, PS_RDY,<br/>Get_Sink_Cap, Hard Reset, error;<br/>AVS position and current classes"| FSM
-    FSM -->|"Request (step, class, CM),<br/>Sink_Caps, Hard Reset"| DRV
+    DRV -->|"events: SPR caps, EPR caps, EPR_Mode result,<br/>Accept, Reject, PS_RDY, Get_Sink_Cap, Hard Reset, error"| FSM
+    FSM -->|"Request 5 V / EPR_Request (step), EPR_Mode Enter,<br/>EPR_KeepAlive, Sink_Caps, Hard Reset"| DRV
     DRV <-->|"START / STOP / WRITE / READ"| I2C
     I2C <-->|"SCL, SDA"| FUSB["FUSB302B"]
-    FSM -->|"mode, step, FULL_3A, standby"| DISP
+    FSM -->|"mode, step, standby"| DISP
     FSM --> OUTEN
     FLT["FAULT_N"] --> OUTEN
     OUTEN -->|"OUT_EN"| EFUSE["eFuse"]
@@ -104,51 +110,61 @@ flowchart TB
 | File | Module | Job | Interface |
 |---|---|---|---|
 | `src/tt_um_jianqianggu_avs_sink.v` | top | pins, 1 ms prescaler, button sampling (10 ms), `OUT_EN` and fault latch | Tiny Tapeout pins |
-| `src/avs_sink_fsm.v` | `avs_sink_fsm` | sink policy: what to request, timers (10 ms ticks), Hard Reset decisions | events in; Request (step, current class, CM) out; contract (mode, step, full) out |
-| `src/fusb302_ctrl.v` | `fusb302_ctrl` | FUSB302B setup, CC orientation, polling, RX FIFO parse (finds the SPR AVS APDO), TX FIFO packets (Request, Sink_Capabilities, Accept, Not_Supported), MessageID | I2C master commands; PD events to the FSM |
+| `src/avs_sink_fsm.v` | `avs_sink_fsm` | sink policy: SPR 5 V contract, EPR entry, EPR_Request, keep-alive, timers (10 ms ticks), Hard Reset decisions | events in; message requests out; contract (mode, step) out |
+| `src/fusb302_ctrl.v` | `fusb302_ctrl` | FUSB302B setup, CC orientation, polling, RX FIFO parse (EPR Mode capable bit, EPR_Mode action, chunked EPR caps: keeps the EPR AVS APDO), Chunk Request, TX FIFO packets (Request, EPR_Mode, EPR_Request, EPR_KeepAlive, Sink_Capabilities, Accept, Not_Supported), MessageID | I2C master commands; PD events to the FSM |
 | `src/i2c_master.v` | `i2c_master` | one I2C command at a time: START, STOP, WRITE byte, READ byte + ACK/NACK | `go`/`busy` handshake, open-drain pin controls |
 | `src/vdisp_1digit.v` | `vdisp_1digit` | contract voltage on one digit | mode, step, fault in; segments out |
 
 Compact encodings used to fit one tile:
 
-- **Voltage** is a 5-bit step index: 0 = 9.0 V, 1 = 9.5 V ... 22 = 20.0 V. The
-  Request voltage field is 360 + 20 x step (25 mV units). After plugging in, the
-  chip starts at 9.0 V.
-- **Charger current** per AVS range is kept as a class: 3 = at least 3 A, 2 = at
-  least 2 A, 1 = less. The chip requests 3.0 A, 2.0 A or 1.0 A to match, and sets
-  Capability Mismatch whenever it is not 3 A.
+- **Voltage** is a 5-bit step index: 0 = 15.0 V, 1 = 15.5 V ... 26 = 28.0 V. The
+  EPR_Request voltage field is 600 + 20 x step (25 mV units). After plugging in,
+  the chip starts at 15.0 V. Every EPR AVS APDO covers at least 15-28 V (R3.2
+  Table 10.15), so the step needs no range check against the APDO.
+- **Current** is 5 A if the APDO's PDP is 140 W or more, else 3 A.
+- **Capabilities:** only chunk 1 of EPR_Source_Capabilities is parsed (EPR
+  objects always start at position 8, which is in chunk 1), and only the first
+  EPR AVS APDO is kept (28 bits plus its position) for the EPR_Request copy.
+- **Events** from the driver are decodes of the packet just read, not registers.
 
 ## State diagrams
 
 ### Sink policy (`avs_sink_fsm`)
 
 State numbers are the values of the internal `state` register: 0 UNATTACHED,
-1 WAIT_CAPS, 2 EVAL, 3 WAIT_ACCEPT, 4 WAIT_PS_RDY, 5 AVS_LOW, 6 AVS_FULL,
-7 HARD_RESET, 8 NO_AVS. From any state, a detach goes to UNATTACHED, and a
-received Hard Reset or an unacknowledged message goes to HARD_RESET.
+1 WAIT_CAPS, 2 EVAL, 3 WAIT_ACCEPT, 4 WAIT_PS_RDY, 5 EPR_READY, 6 WAIT_EPR,
+7 HARD_RESET, 8 ONLY_5V. From any state, a detach goes to UNATTACHED, and a
+received Hard Reset, a Reject / Wait / Not_Supported or an unacknowledged message
+goes to HARD_RESET. `epr` is set in EPR Mode; `epr_skip` is set when EPR did not
+work and is cleared only by unplugging.
 
 ```mermaid
 stateDiagram-v2
     [*] --> UNATTACHED
-    UNATTACHED --> WAIT_CAPS: attached, 5 V default
-    WAIT_CAPS --> EVAL: Source_Capabilities
+    UNATTACHED --> WAIT_CAPS: attached, 5 V
+    WAIT_CAPS --> EVAL: Source_Capabilities (epr = 0), EPR_Source_Capabilities (epr = 1)
     WAIT_CAPS --> HARD_RESET: 620 ms without caps
-    EVAL --> NO_AVS: no SPR AVS APDO
-    EVAL --> WAIT_ACCEPT: send Request (step, class, CM)
+    EVAL --> WAIT_ACCEPT: Request 5 V (epr = 0) or EPR_Request at the step (epr = 1)
+    EVAL --> HARD_RESET: epr = 1 and no EPR AVS APDO (sets epr_skip)
     WAIT_ACCEPT --> WAIT_PS_RDY: Accept
-    WAIT_ACCEPT --> HARD_RESET: Reject, or no Accept in 30 ms
-    WAIT_PS_RDY --> AVS_LOW: PS_RDY, CM set (below 3 A)
-    WAIT_PS_RDY --> AVS_FULL: PS_RDY, 3 A
+    WAIT_ACCEPT --> HARD_RESET: no Accept in 30 ms
+    WAIT_PS_RDY --> WAIT_EPR: epr = 0 and EPR Mode capable and not epr_skip, send EPR_Mode Enter
+    WAIT_PS_RDY --> ONLY_5V: epr = 0, no EPR or epr_skip
+    WAIT_PS_RDY --> EPR_READY: epr = 1
     WAIT_PS_RDY --> HARD_RESET: no PS_RDY in 800 ms
-    AVS_LOW --> EVAL: new caps (3 A offered), UP, DOWN
-    AVS_FULL --> EVAL: new caps, UP, DOWN
-    NO_AVS --> EVAL: new caps
-    NO_AVS --> HARD_RESET: 30 s on 5 V
-    HARD_RESET --> WAIT_CAPS: after 1 s
+    WAIT_EPR --> WAIT_CAPS: Enter Succeeded (epr = 1)
+    WAIT_EPR --> ONLY_5V: Enter Failed (sets epr_skip)
+    WAIT_EPR --> HARD_RESET: 500 ms, or refused (sets epr_skip)
+    EPR_READY --> EVAL: UP, DOWN, new EPR caps
+    EPR_READY --> EPR_READY: 300 ms idle, send EPR_KeepAlive
+    EPR_READY --> HARD_RESET: SPR caps or EPR_Mode Exit
+    ONLY_5V --> EVAL: new caps
+    HARD_RESET --> WAIT_CAPS: after 1 s (epr = 0)
 ```
 
-`OUT_EN` is high only in `AVS_FULL`. Get_Sink_Cap is answered from any attached
-state except `HARD_RESET`, without leaving the current state.
+`OUT_EN` is high only in the EPR AVS contract (`mode` 2). Get_Sink_Cap is
+answered from any attached state except `HARD_RESET`, without leaving the
+current state.
 
 ### FUSB302B driver (`fusb302_ctrl`)
 
@@ -176,7 +192,7 @@ stateDiagram-v2
     POLL --> PD_RESET: Hard Reset received or sent
     POLL --> FIFO: RX FIFO not empty
     POLL --> IDLE: nothing received
-    FIFO --> IDLE: parse packet, raise event
+    FIFO --> IDLE: parse packet, raise event, queue a reply
 ```
 
 - `POLL` reads Interrupta, Interruptb, Status0 and Status1 (0x3E-0x41) in one
@@ -185,7 +201,10 @@ stateDiagram-v2
 - `TX` writes `SOP1 SOP1 SOP1 SOP2 PACKSYM|len header data JAM_CRC EOP TXOFF TXON`
   into the TX FIFO in one burst.
 - `FIFO` reads the token byte, the header, the data objects and the 4 CRC bytes,
-  and parses them as they arrive (no packet buffer).
+  and parses them as they arrive (no packet buffer). Chunk 0 of
+  EPR_Source_Capabilities queues a Chunk Request; chunk 1 raises the EPR caps
+  event. Replies (Accept for Soft_Reset, Chunk Request, Not_Supported) are queued
+  and sent from `IDLE`, one at a time.
 
 ## Pins
 
@@ -197,46 +216,44 @@ stateDiagram-v2
 | `uo[7]` | display decimal point (".5 V") |
 | `uio[0..7]` | daughterboard, see the interface table above |
 
-Display: the decimal point means ".5"; the digit is the volts above 10, with
-two special shapes:
+Display: the decimal point means ".5"; the digit is the volts above 15, in hex:
 
 | Display | Voltage |
 |---|---|
-| `q` / `q.` | 9.0 V / 9.5 V (`q` is the 9 shape without the bottom bar) |
-| `0` ... `8.` | 10.0 V ... 18.5 V |
-| `9` / `9.` | 19.0 V / 19.5 V (normal 9, with the bottom bar) |
-| `F` | 20.0 V |
-| `-` | 5 V default (no AVS contract yet) |
+| `0` / `0.` | 15.0 V / 15.5 V |
+| `1` ... `9.` | 16.0 V ... 24.5 V |
+| `A` / `A.` | 25.0 V / 25.5 V |
+| `b` / `b.` | 26.0 V / 26.5 V |
+| `C` / `C.` | 27.0 V / 27.5 V |
+| `d` | 28.0 V |
+| `-` | 5 V (no EPR contract yet, or EPR refused) |
 | blank | no charger |
 | `E` | output fault |
 
 ## Build results
 
-GF180 (`gf180mcuD`), 1x1 tile, 10 MHz timing constraint (`CLOCK_PERIOD` 100 ns):
+GF180 (`gf180mcuD`), 1x1 tile, 10 MHz timing constraint (`CLOCK_PERIOD` 100 ns).
+Generic synthesis estimate (Yosys, before the flow): about 32.3k µm², against
+30.4k µm² for the SPR chip on `main`, which the flow placed at 74 %
+utilization. The CI flow numbers for this branch are in its `gds` run.
 
-| Item | Value |
-|---|---|
-| Cell area | 32,430 µm² (flip-flops 13,814 µm²) |
-| Core area | 51,967 µm² |
-| Placement utilization | 74 % (`PL_TARGET_DENSITY_PCT` 80) |
-| GDS, precheck, gate-level test, viewer | pass |
-
-Two larger variants exist on other branches: `avs-sink` (the same design before
-the 1x1 compaction, 1x2 tile) and `avs-sink-bmc` (the whole USB PD PHY on the
-chip, no FUSB302B, 1x2 tile).
+Other variants on other branches: `main` (SPR AVS 9.0-20.0 V, 3 A, 1x1),
+`avs-sink` (SPR AVS before the 1x1 compaction, 1x2) and `avs-sink-bmc` (the whole
+USB PD PHY on the chip, no FUSB302B, 1x2).
 
 ## Tests
 
 | Test | How to run | What it covers |
 |---|---|---|
-| cocotb (CI) | `cd test && make -B` | attach on reset (RTL and gate level); full negotiation, 0.5 V steps, eFuse fault (RTL) |
-| Local scenario | see [test/README.md](test/README.md) | everything above plus Not_Supported, GoodCRC filtering, Soft_Reset, replug, failed transmission, charger Hard Reset, CC2 orientation |
+| cocotb (CI) | `cd test && make -B` | attach on reset (RTL and gate level); SPR 5 V, EPR entry, 2-chunk EPR caps, EPR_Request 15-28 V, keep-alive, eFuse fault (RTL) |
+| Local scenario | see [test/README.md](test/README.md) | everything above plus Not_Supported (VDM, EPR_Get_Sink_Cap), Get_Sink_Cap, GoodCRC filtering, replug, failed transmission, charger Hard Reset, Enter Failed (non-EPR cable), a 100 W charger with 36 V fixed (APDO at position 10, 3 A), CC2 orientation |
 
-The testbench (`test/tb.v`) puts a behavioral FUSB302B (`test/fusb302_model.v`:
-I2C slave, registers, FIFOs, token checks) on the chip's I2C pins, with a charger
-policy (`test/fake_source.v`) behind it that behaves like a 40 W dynamic charger.
-The model checks every packet the chip sends: framing tokens, header revision and
-roles, MessageID sequence, and that the transmitter is enabled on the right CC.
+The testbench (`test/tb.v`) puts a behavioral FUSB302B with a 140 W EPR charger
+behind it (`test/fusb302_model.v`) on the chip's I2C pins. The model checks every
+packet the chip sends: framing tokens, header revision and roles, MessageID
+sequence, that the transmitter is enabled on the right CC, the EPR_Mode and
+EPR_Request contents (position, APDO copy, voltage range and step, current
+limit), and that the chip never leaves EPR Mode silent for more than 875 ms.
 
 ## Repository layout
 

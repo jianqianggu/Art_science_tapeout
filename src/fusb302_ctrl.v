@@ -11,9 +11,12 @@
 //     transmitter on the active CC,
 //   * polls Interrupta..Status1 (0x3E-0x41) in one burst read,
 //   * reads each received packet from the RX FIFO and parses it as it streams
-//     in (Source_Capabilities: finds the SPR AVS APDO, no packet buffer),
-//   * writes Request / Sink_Capabilities / Accept / Not_Supported packets into
-//     the TX FIFO with SOP, PACKSYM, JAM_CRC, EOP, TXOFF, TXON tokens,
+//     in, no packet buffer: Source_Capabilities (EPR Mode capable bit),
+//     EPR_Mode (action), chunked EPR_Source_Capabilities (asks for chunk 1,
+//     keeps the first EPR AVS APDO for the EPR_Request copy),
+//   * writes Request / EPR_Request / EPR_Mode / Chunk Request / EPR_KeepAlive /
+//     Sink_Capabilities / Accept / Not_Supported packets into the TX FIFO with
+//     SOP, PACKSYM, JAM_CRC, EOP, TXOFF, TXON tokens,
 //   * sends Hard Reset (Control3.SEND_HARD_RESET) and handles received ones.
 // Register and token values are from the FUSB302B datasheet (Tables 15-41).
 
@@ -32,31 +35,36 @@ module fusb302_ctrl #(
 
     // To avs_sink_fsm
     output reg         attached,
-    output reg         ev_caps,
-    output reg         caps_has_avs,
-    output reg  [3:0]  caps_avs_pos,
-    output reg  [1:0]  caps_cur15,        // current class 9-15 V: 3 >= 3 A, 2 >= 2 A, 1 less
-    output reg  [1:0]  caps_cur20,        // current class 15-20 V
-    output reg         ev_accept,
-    output reg         ev_reject,
-    output reg         ev_ps_rdy,
-    output reg         ev_get_sink_cap,
-    output reg         ev_hard_reset_rx,
-    output reg         ev_error,
+    output wire        ev_caps,           // SPR Source_Capabilities
+    output reg         caps_epr,          // ...5 V PDO B23 "EPR Mode capable"
+    output wire        ev_ecaps,          // EPR_Source_Capabilities (complete)
+    output reg         caps_has_avs,      // ...with an EPR AVS APDO
+    output wire        avs_5a,            // ...its PDP is >= 140 W: request 5 A
+    output wire        ev_epr_ok,         // EPR_Mode Enter Succeeded
+    output wire        ev_epr_fail,       // EPR_Mode Enter Failed or Exit
+    output wire        ev_accept,
+    output wire        ev_reject,
+    output wire        ev_ps_rdy,
+    output wire        ev_get_sink_cap,
+    output wire        ev_hard_reset_rx,
+    output wire        ev_error,
 
     // From avs_sink_fsm
-    input  wire [4:0]  req_idx,           // Request: voltage step (0 = 9.0 V, 0.5 V steps)
-    input  wire [1:0]  req_cur,           //          current class (3 = 3 A, 2 = 2 A, 1 = 1 A)
-    input  wire        req_cm,            //          Capability Mismatch
+    input  wire        epr,               // in EPR Mode: rdo_send sends EPR_Request
+    input  wire [4:0]  req_idx,           // EPR_Request voltage step (0 = 15.0 V, 0.5 V steps)
     input  wire        rdo_send,
+    input  wire        enter_send,
+    input  wire        ka_send,
     input  wire        hard_reset_send,
     input  wire        snk_caps_send
 );
 
-    // Sink_Capabilities: Fixed 5 V 3 A (Higher Capability set) and an SPR AVS
-    // APDO asking for 3 A in both ranges
-    localparam [31:0] SNK_PDO_5V  = 32'h1001912C;
-    localparam [31:0] SNK_PDO_AVS = 32'hE004B12C;
+    // Fixed data objects
+    localparam [31:0] SNK_PDO_5V = 32'h1001912C;  // Sink_Capabilities: 5 V 3 A, Higher Capability
+    localparam [31:0] RDO_5V     = 32'h10419064;  // Request: position 1, EPR capable, 1 A
+    localparam [31:0] EPRMDO_ENT = 32'h018C0000;  // EPR_Mode: Enter, sink PDP 140 W
+    localparam [31:0] CHUNK_REQ  = 32'h00008C00;  // ext header: Chunked, chunk 1, Request Chunk, + 2 pad
+    localparam [31:0] KEEPALIVE  = 32'h00038002;  // ext header: Chunked, size 2; ECDB EPR_KeepAlive
 
     // ------------------------------------------------------------------
     // I2C master
@@ -109,26 +117,31 @@ module fusb302_ctrl #(
     reg [1:0] wcnt;          // ms since the last transaction (for settle waits)
 
     // TX
-    localparam [1:0] K_ACC = 2'd0, K_REQ = 2'd1, K_SNK = 2'd2, K_NS = 2'd3;
-    reg [1:0] tx_kind;
+    localparam [2:0] K_ACC = 3'd0, K_NS = 3'd1, K_REQ = 3'd2, K_SNK = 3'd3,
+                     K_ENT = 3'd4, K_CRQ = 3'd5, K_KA = 3'd6, K_EREQ = 3'd7;
+    reg [2:0] tx_kind;
     reg [2:0] tx_id;         // MessageIDCounter
     reg       tx_busy;       // waiting for I_TXSENT / I_RETRYFAIL / I_HARDSENT
-    reg       req_p, snk_p, acc_p, ns_p, hr_p;
+    reg       req_p, snk_p, acc_p, ns_p, hr_p, ent_p, crq_p, ka_p;
 
     // RX parse
     reg       sop_ok;
     reg [4:0] h_type;
     reg [2:0] h_id, h_ndo;
     reg       h_ext;
-    reg [7:0] t_lo;          // APDO byte 0 (low bits of the 15-20 V current)
-    reg [5:0] t_15lo;        // APDO byte 1 bits 7:2 (low bits of the 9-15 V current)
-    reg [1:0] t_c20;         // 15-20 V class, known after byte 1
+    reg [2:0] act;           // EPR_Mode action / ECDB type (low 3 bits)
+    reg       x_big;         // extended: Data Size > 26 (more than one chunk)
+    reg       x_c1;          // extended: Chunk Number 1
+    reg [27:0] apdo;         // EPR AVS APDO B27..0 (B31..28 = 1101b)
+    reg [3:0] apdo_pos;      // its object position (8 or more)
     reg       found;
+
+    assign avs_5a   = (apdo[7:0] >= 8'd140);
 
     // ------------------------------------------------------------------
     // Transaction descriptor for the current driver state
     // ------------------------------------------------------------------
-    wire [3:0] tx_n   = (tx_kind == K_REQ) ? 4'd4 : (tx_kind == K_SNK) ? 4'd8 : 4'd0;
+    wire [3:0] tx_n   = (tx_kind == K_EREQ) ? 4'd8 : (tx_kind[2:1] == 2'b00) ? 4'd0 : 4'd4;
     wire       x_read = (d_st == D_WAITV) || (d_st == D_M1R) || (d_st == D_M2R) ||
                         (d_st == D_POLL)  || (d_st == D_FIFO);
     wire       x_fifo = (d_st == D_FIFO);
@@ -165,19 +178,40 @@ module fusb302_ctrl #(
     // TX packet bytes: SOP1 x3, SOP2, PACKSYM|len, header, data, JAM_CRC,
     // EOP, TXOFF, TXON
     // ------------------------------------------------------------------
-    wire [4:0]  tx_type = (tx_kind == K_ACC) ? 5'h03 : (tx_kind == K_REQ) ? 5'h02 :
-                          (tx_kind == K_SNK) ? 5'h04 : 5'h10;
-    // Header: ext 0 | NDO | MessageID | power role 0 (sink) | rev 10b (3.0) | data role 0 (UFP) | type
-    wire [15:0] tx_hdr  = {1'b0, 1'b0, tx_n[3:2], tx_id, 1'b0, 2'b10, 1'b0, tx_type};
+    reg  [4:0]  tx_type;
+    always @(*)
+        case (tx_kind)
+            K_ACC:   tx_type = 5'h03;   // Accept
+            K_NS:    tx_type = 5'h10;   // Not_Supported
+            K_REQ:   tx_type = 5'h02;   // Request
+            K_SNK:   tx_type = 5'h04;   // Sink_Capabilities
+            K_ENT:   tx_type = 5'h0A;   // EPR_Mode
+            K_CRQ:   tx_type = 5'h11;   // EPR_Source_Capabilities (Chunk Request), extended
+            K_KA:    tx_type = 5'h10;   // Extended_Control, extended
+            default: tx_type = 5'h09;   // EPR_Request
+        endcase
+    wire        tx_ext  = (tx_kind == K_CRQ) || (tx_kind == K_KA);
+    // Header: ext | NDO | MessageID | power role 0 (sink) | rev 10b (3.x) | data role 0 (UFP) | type
+    wire [15:0] tx_hdr  = {tx_ext, 1'b0, tx_n[3:2], tx_id, 1'b0, 2'b10, 1'b0, tx_type};
 
     reg  [5:0] bidx;
     wire [5:0] tk = bidx - 6'd7;                     // index after the header
-    // AVS RDO (Table 6.26): voltage in 25 mV units = 360 + 20 x step (9.0 V + 0.5 V x step),
-    // current in 50 mA units = 20 / 40 / 60 for 1 / 2 / 3 A
-    wire [11:0] v25    = 12'd360 + {3'd0, req_idx, 4'd0} + {5'd0, req_idx, 2'd0};
-    wire [6:0]  cur50  = (req_cur == 2'd3) ? 7'd60 : (req_cur == 2'd2) ? 7'd40 : 7'd20;
-    wire [31:0] rdo_w  = {caps_avs_pos, 1'b0, req_cm, 5'd0, v25, 2'b00, cur50};   // 4+1+1+5+12+2+7
-    wire [31:0] tx_dw  = (tx_kind == K_REQ) ? rdo_w : tk[2] ? SNK_PDO_AVS : SNK_PDO_5V;
+    // EPR AVS RDO (Table 6.26): position, EPR capable (B22), voltage in 25 mV
+    // units = 600 + 20 x step (15.0 V + 0.5 V x step), current in 50 mA units
+    // 100 (5 A) or 60 (3 A). The second object is a copy of the APDO.
+    wire [11:0] v25    = 12'd600 + {3'd0, req_idx, 4'd0} + {5'd0, req_idx, 2'd0};
+    wire [6:0]  cur50  = avs_5a ? 7'd100 : 7'd60;
+    wire [31:0] erdo   = {apdo_pos, 5'd0, 1'b1, 1'b0, v25, 2'b00, cur50};   // 4+5+1+1+12+2+7
+    reg  [31:0] tx_dw;
+    always @(*)
+        case (tx_kind)
+            K_REQ:   tx_dw = RDO_5V;
+            K_SNK:   tx_dw = SNK_PDO_5V;
+            K_ENT:   tx_dw = EPRMDO_ENT;
+            K_CRQ:   tx_dw = CHUNK_REQ;
+            K_KA:    tx_dw = KEEPALIVE;
+            default: tx_dw = tk[2] ? {4'hD, apdo} : erdo;
+        endcase
     reg  [7:0] tx_byte;
     always @(*) begin
         if (bidx < 6'd3)       tx_byte = 8'h12;                       // SOP1
@@ -251,30 +285,41 @@ module fusb302_ctrl #(
     // Parse helpers
     // ------------------------------------------------------------------
     wire       h_ctrl = !h_ext && (h_ndo == 3'd0);
-    wire [5:0] dk     = bidx - 6'd3;                 // data byte index
-    wire       caps_msg = sop_ok && !h_ext && (h_type == 5'h01) && (h_ndo != 3'd0);
+    wire [5:0] dk     = bidx - 6'd3;                 // data byte index (ext: 0-1 = ext header)
+    // chunk 1 of EPR_Source_Capabilities: data byte dk is byte dk + 24 of the
+    // message, so object position = dk / 4 + 7 and dk[1:0] is the byte in it
+    wire       ecaps1 = h_ext && (h_type == 5'h11) && x_c1;
 
-    // Current class of a 10-bit APDO current (10 mA units)
-    function [1:0] cls;
-        input [9:0] i;
-        cls = (i >= 10'd300) ? 2'd3 : (i >= 10'd200) ? 2'd2 : 2'd1;
-    endfunction
+    // ------------------------------------------------------------------
+    // Events: one-cycle decodes of the packet that has just been read
+    // ------------------------------------------------------------------
+    wire poll_end = (d_st == D_POLL) && x_done && vbus_last;
+    wire rx_end   = (d_st == D_FIFO) && x_done && sop_ok && !(h_ctrl && h_type == 5'h01);  // not GoodCRC
+    wire rx_data  = rx_end && !h_ext && !h_ctrl;
+    wire rx_ctl   = rx_end && h_ctrl;
+    wire chunk0   = !x_c1 && x_big;                  // EPR caps chunk 0 of 2: ask for chunk 1
+
+    assign ev_hard_reset_rx = poll_end && f_hr;
+    assign ev_error         = poll_end && !f_hr && !f_hs && f_rf;
+    assign ev_caps          = rx_data && (h_type == 5'h01);                  // Source_Capabilities
+    assign ev_epr_ok        = rx_data && (h_type == 5'h0A) && (act == 3'd3); // EPR_Mode Enter Succeeded
+    assign ev_epr_fail      = rx_data && (h_type == 5'h0A) && act[2];        // Enter Failed, Exit
+    assign ev_ecaps         = rx_end && h_ext && (h_type == 5'h11) && !chunk0;
+    assign ev_accept        = rx_ctl && (h_type == 5'h03);
+    assign ev_reject        = rx_ctl && (h_type == 5'h04 || h_type == 5'h0C || h_type == 5'h10);  // Reject, Wait, Not_Supported
+    assign ev_ps_rdy        = rx_ctl && (h_type == 5'h06);
+    assign ev_get_sink_cap  = rx_ctl && (h_type == 5'h08);
 
     // ------------------------------------------------------------------
     // Main
     // ------------------------------------------------------------------
     always @(posedge clk) begin
-        ev_caps          <= 1'b0;
-        ev_accept        <= 1'b0;
-        ev_reject        <= 1'b0;
-        ev_ps_rdy        <= 1'b0;
-        ev_get_sink_cap  <= 1'b0;
-        ev_hard_reset_rx <= 1'b0;
-        ev_error         <= 1'b0;
 
         if (rdo_send)        req_p <= 1'b1;
         if (snk_caps_send)   snk_p <= 1'b1;
         if (hard_reset_send) hr_p  <= 1'b1;
+        if (enter_send)      ent_p <= 1'b1;
+        if (ka_send)         ka_p  <= 1'b1;
 
         if (tick_1ms && wcnt != 2'd3) wcnt <= wcnt + 2'd1;
 
@@ -282,10 +327,8 @@ module fusb302_ctrl #(
             d_st         <= D_SWRES;
             e_st         <= E_IDLE;
             attached     <= 1'b0;
+            caps_epr     <= 1'b0;
             caps_has_avs <= 1'b0;
-            caps_avs_pos <= 4'd0;
-            caps_cur15   <= 2'd1;
-            caps_cur20   <= 2'd1;
             cc2          <= 1'b0;
             bc1          <= 2'd0;
             bc_last      <= 2'd0;
@@ -296,7 +339,7 @@ module fusb302_ctrl #(
             tx_kind      <= K_ACC;
             tx_id        <= 3'd0;
             tx_busy      <= 1'b0;
-            {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
+            {req_p, snk_p, acc_p, ns_p, hr_p, ent_p, crq_p, ka_p} <= 8'b0;
             bidx         <= 6'd0;
             rd_wait      <= 1'b0;
             sop_ok       <= 1'b0;
@@ -304,9 +347,11 @@ module fusb302_ctrl #(
             h_id         <= 3'd0;
             h_ndo        <= 3'd0;
             h_ext        <= 1'b0;
-            t_lo         <= 8'd0;
-            t_15lo       <= 6'd0;
-            t_c20        <= 2'd1;
+            act          <= 3'd0;
+            x_big        <= 1'b0;
+            x_c1         <= 1'b0;
+            apdo         <= 28'd0;
+            apdo_pos     <= 4'd0;
             found        <= 1'b0;
         end else begin
             // ---------------- transaction engine ----------------
@@ -345,24 +390,33 @@ module fusb302_ctrl #(
                             h_ndo <= i_dout[6:4];
                             h_id  <= i_dout[3:1];
                             found <= 1'b0;
+                            x_c1  <= 1'b0;
                         end
-                        if (bidx >= 6'd3 && dk < {1'b0, h_ndo, 2'b00} && !found) begin
-                            case (dk[1:0])
-                                2'd0: t_lo <= i_dout;
-                                2'd1: begin
-                                    t_c20  <= cls({i_dout[1:0], t_lo});     // 15-20 V current
-                                    t_15lo <= i_dout[7:2];
-                                end
-                                2'd2: t_lo[1:0] <= cls({i_dout[3:0], t_15lo});   // 9-15 V class
-                                default:
-                                    // SPR AVS APDO: B31..30 = 11, B29..28 = 10; keep the first
-                                    if (caps_msg && i_dout[7:4] == 4'hE) begin
-                                        caps_cur15   <= t_lo[1:0];
-                                        caps_cur20   <= t_c20;
-                                        caps_avs_pos <= {1'b0, dk[4:2]} + 4'd1;
-                                        found        <= 1'b1;
+                        if (bidx >= 6'd3) begin
+                            // Source_Capabilities: 5 V PDO byte 2, B23 = EPR Mode capable
+                            if (!h_ext && h_type == 5'h01 && dk == 6'd2) caps_epr <= i_dout[7];
+                            // EPR_Mode action (byte 3) / ECDB type (ext byte 2)
+                            if (dk == (h_ext ? 6'd2 : 6'd3)) act <= i_dout[2:0];
+                            if (h_ext && dk == 6'd0) x_big <= (i_dout > 8'd26);
+                            if (h_ext && dk == 6'd1) begin
+                                x_c1 <= (i_dout[6:3] == 4'd1);
+                                if (i_dout[0]) x_big <= 1'b1;
+                            end
+                            // EPR AVS APDO: B31..28 = 1101b; keep the first one
+                            if (ecaps1 && dk >= 6'd4 && !found) begin
+                                case (dk[1:0])
+                                    2'd0: apdo[7:0]   <= i_dout;
+                                    2'd1: apdo[15:8]  <= i_dout;
+                                    2'd2: apdo[23:16] <= i_dout;
+                                    default: begin
+                                        apdo[27:24] <= i_dout[3:0];
+                                        if (i_dout[7:4] == 4'hD) begin
+                                            found    <= 1'b1;
+                                            apdo_pos <= {1'b0, dk[4:2]} + 4'd7;
+                                        end
                                     end
-                            endcase
+                                endcase
+                            end
                         end
                     end
                     default: begin                   // Status0 reads
@@ -377,9 +431,12 @@ module fusb302_ctrl #(
                 if (hr_p) begin
                     hr_p <= 1'b0;
                     d_st <= D_HRST;
-                end else if (!tx_busy && (acc_p || req_p || snk_p || ns_p)) begin
+                end else if (!tx_busy && (acc_p || crq_p || req_p || ent_p || ka_p || snk_p || ns_p)) begin
                     if (acc_p)      begin tx_kind <= K_ACC; acc_p <= 1'b0; end
-                    else if (req_p) begin tx_kind <= K_REQ; req_p <= 1'b0; end
+                    else if (crq_p) begin tx_kind <= K_CRQ; crq_p <= 1'b0; end
+                    else if (req_p) begin tx_kind <= epr ? K_EREQ : K_REQ; req_p <= 1'b0; end
+                    else if (ent_p) begin tx_kind <= K_ENT; ent_p <= 1'b0; end
+                    else if (ka_p)  begin tx_kind <= K_KA;  ka_p  <= 1'b0; end
                     else if (snk_p) begin tx_kind <= K_SNK; snk_p <= 1'b0; end
                     else            begin tx_kind <= K_NS;  ns_p  <= 1'b0; end
                     d_st <= D_TX;
@@ -414,43 +471,38 @@ module fusb302_ctrl #(
                     D_TX:    begin tx_busy <= 1'b1; d_st <= D_IDLE; end
 
                     D_POLL: begin
-                        if (!vbus_last) begin                // VBUS gone: detached
-                            attached <= 1'b0;
+                        if (!vbus_last || f_hr || f_hs) begin   // detached, or Hard Reset received / sent
+                            if (!vbus_last) begin
+                                attached <= 1'b0;
+                                d_st     <= D_WAITV;
+                            end else
+                                d_st     <= D_PDRST;
+                            tx_id    <= 3'd0;               // counters restart
                             tx_busy  <= 1'b0;
-                            {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
-                            tx_id    <= 3'd0;               // new attach: counters restart
-                            d_st     <= D_WAITV;
-                        end else if (f_hr || f_hs) begin     // Hard Reset received or sent
-                            if (f_hr) ev_hard_reset_rx <= 1'b1;
-                            tx_id    <= 3'd0;
-                            tx_busy  <= 1'b0;
-                            {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
-                            d_st     <= D_PDRST;
+                            {req_p, snk_p, acc_p, ns_p, hr_p, ent_p, crq_p, ka_p} <= 8'b0;
                         end else begin
                             if (f_txs) begin tx_busy <= 1'b0; tx_id <= tx_id + 3'd1; end
-                            if (f_rf)  begin tx_busy <= 1'b0; ev_error <= 1'b1; end
+                            if (f_rf)  tx_busy <= 1'b0;
                             d_st <= rx_empty ? D_IDLE : D_FIFO;
                         end
                     end
 
-                    D_FIFO: begin
+                    D_FIFO: begin                            // events: see the decodes above
                         d_st <= D_IDLE;
-                        if (sop_ok && !(h_ctrl && h_type == 5'h01)) begin   // skip GoodCRC
-                            if (h_ext) ns_p <= 1'b1;
-                            else if (!h_ctrl) begin
-                                if (h_type == 5'h01) begin   // Source_Capabilities
-                                    caps_has_avs <= found;
-                                    ev_caps      <= 1'b1;
-                                end else ns_p <= 1'b1;
+                        if (rx_end) begin
+                            if (h_ext) begin
+                                if (h_type == 5'h11) begin           // EPR_Source_Capabilities
+                                    if (chunk0) crq_p <= 1'b1;
+                                    else        caps_has_avs <= found;
+                                end else if (!(h_type == 5'h10 && act == 3'd4))
+                                    ns_p <= 1'b1;                    // not EPR_KeepAlive_Ack
+                            end else if (!h_ctrl) begin
+                                if (h_type != 5'h01 && h_type != 5'h0A) ns_p <= 1'b1;
                             end else begin
                                 case (h_type)
-                                    5'h03: ev_accept       <= 1'b1;
-                                    5'h04,
-                                    5'h0C: ev_reject       <= 1'b1;   // Reject, Wait
-                                    5'h06: ev_ps_rdy       <= 1'b1;
-                                    5'h08: ev_get_sink_cap <= 1'b1;
-                                    5'h05: ;                          // Ping: ignore
-                                    5'h0D: begin                      // Soft_Reset: Accept, ID to 0
+                                    5'h03, 5'h04, 5'h0C, 5'h10,
+                                    5'h06, 5'h08, 5'h05: ;           // events, Ping
+                                    5'h0D: begin                     // Soft_Reset: Accept, ID to 0
                                         acc_p <= 1'b1;
                                         tx_id <= 3'd0;
                                     end

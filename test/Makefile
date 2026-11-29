@@ -35,7 +35,7 @@ endif
 COMPILE_ARGS 		+= -I$(SRC_DIR)
 
 # Include the testbench sources (FUSB302B model + charger model):
-VERILOG_SOURCES += $(PWD)/fusb302_model.v $(PWD)/fake_source.v $(PWD)/tb.v
+VERILOG_SOURCES += $(PWD)/fusb302_model.v $(PWD)/tb.v
 TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:

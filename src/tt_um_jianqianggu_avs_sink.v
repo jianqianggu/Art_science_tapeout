@@ -1,24 +1,27 @@
 `default_nettype none
 `timescale 1ns/1ps
-// tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink
+// tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD EPR AVS sink
 //
-// Turns a USB-C charger with SPR AVS (e.g. Apple 40 W Dynamic / 60 W max) into
-// an adjustable 9.0-20.0 V, 3 A supply. A FUSB302B on the daughterboard does
-// the USB PD PHY; this chip drives it over I2C and runs the sink policy:
-//   5 V default -> AVS 9.0 V at 2.0 A with Capability Mismatch (2.65 A offered)
-//   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 9.0 V @ 3.0 A.
-// Compact 1x1 build: voltage as a 0.5 V step index, currents as 3/2/1 A
-// classes, 10 ms policy timers, Reject or timeout -> Hard Reset.
-// UP / DOWN then move the voltage in 0.5 V steps. OUT_EN switches the
-// daughterboard's eFuse on only in the 3 A contract, and keeps it off during the
-// first 5 V -> AVS transition.
+// Turns a USB-C charger with EPR AVS (e.g. Apple 140 W: EPR AVS 15-28 V) into
+// an adjustable 15.0-28.0 V, 5 A supply. A FUSB302B on the daughterboard does
+// the USB PD PHY (a TPD4S480 keeps its CC pins below 6 V); this chip drives it
+// over I2C and runs the sink policy:
+//   SPR caps -> 5 V Request with "EPR capable" -> EPR_Mode Enter -> Succeeded
+//   -> EPR_Source_Capabilities (2 chunks) -> EPR_Request 15.0 V 5 A
+//   -> EPR_KeepAlive every 300 ms.
+// Compact 1x1 build: voltage as a 0.5 V step index, 10 ms policy timers,
+// Reject or timeout -> Hard Reset; EPR entry failure -> stay on 5 V.
+// UP / DOWN move the voltage in 0.5 V steps. OUT_EN switches the
+// daughterboard's eFuse on in the EPR AVS contract, and keeps it off during
+// the 5 V -> 15 V transition.
 //
-// Display (one digit on uo_out): volts above 10, dp = ".5"
-//   "q" = 9.0 V, "0" = 10.0 V, "3." = 13.5 V, "9" = 19.0 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
+// Display (one digit on uo_out): volts above 15 as hex, dp = ".5"
+//   "0" = 15.0 V, "5." = 20.5 V, "9" = 24.0 V, "A" = 25 V, "b" = 26 V, "C" = 27 V,
+//   "d" = 28.0 V, "-" = 5 V, blank = 0 V,
 //   "E" = output fault (FAULT_N went low), cleared by unplugging or reset
 //
 // uio: [0] SCL, [1] SDA (open drain, 4.7k pull-ups on the daughterboard),
-//      [2] INT_N (unused), [3] FAULT_N in, [4] OUT_EN, [5] FULL_3A,
+//      [2] INT_N (unused), [3] FAULT_N in, [4] OUT_EN, [5] FULL_5A,
 //      [6] ATTACHED, [7] LOAD_STANDBY
 
 module tt_um_jianqianggu_avs_sink #(
@@ -80,41 +83,48 @@ module tt_um_jianqianggu_avs_sink #(
     end
 
     // ---------------- sink policy + FUSB302B driver ----------------
-    wire        rdo_send, hr_send, snk_caps, standby, full, req_cm;
+    wire        rdo_send, hr_send, snk_caps, standby, epr, enter_send, ka_send;
     wire [4:0]  req_idx, v_idx;
-    wire [1:0]  req_cur, mode, cur15, cur20;
+    wire [1:0]  mode;
     wire [3:0]  st;
-    wire        attached, ev_caps, ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err, has_avs;
-    wire [3:0]  avs_pos;
+    wire        attached, ev_caps, caps_epr, ev_ecaps, has_avs, avs_5a, ev_ok, ev_fail;
+    wire        ev_acc, ev_rej, ev_rdy, ev_gsc, ev_hrx, ev_err;
     wire        scl_low, sda_low;
 
     avs_sink_fsm u_sink (
         .clk(clk), .rst(rst), .tick_10ms(sample),
         .attached(attached),
-        .ev_caps(ev_caps), .caps_has_avs(has_avs), .cur15(cur15), .cur20(cur20),
+        .ev_caps(ev_caps), .caps_epr(caps_epr),
+        .ev_ecaps(ev_ecaps), .caps_has_avs(has_avs),
+        .ev_epr_ok(ev_ok), .ev_epr_fail(ev_fail),
         .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
         .ev_get_sink_cap(ev_gsc), .ev_error(ev_err), .ev_hard_reset_rx(ev_hrx),
         .ev_v_up(p_up), .ev_v_down(p_dn),
-        .rdo_send(rdo_send), .req_idx(req_idx), .req_cur(req_cur), .req_cm(req_cm),
+        .rdo_send(rdo_send), .epr(epr), .req_idx(req_idx),
+        .enter_send(enter_send), .ka_send(ka_send),
         .snk_caps_send(snk_caps), .hard_reset_send(hr_send),
-        .mode(mode), .v_idx(v_idx), .full(full), .load_standby(standby), .state(st)
+        .mode(mode), .v_idx(v_idx), .load_standby(standby), .state(st)
     );
 
     fusb302_ctrl #(.CLK_HZ(CLK_HZ), .I2C_HZ(I2C_HZ)) u_phy (
         .clk(clk), .rst(rst), .tick_1ms(tick_1ms),
         .scl_low(scl_low), .sda_low(sda_low), .sda_in(uio_in[1]),
         .attached(attached),
-        .ev_caps(ev_caps), .caps_has_avs(has_avs), .caps_avs_pos(avs_pos),
-        .caps_cur15(cur15), .caps_cur20(cur20),
+        .ev_caps(ev_caps), .caps_epr(caps_epr),
+        .ev_ecaps(ev_ecaps), .caps_has_avs(has_avs), .avs_5a(avs_5a),
+        .ev_epr_ok(ev_ok), .ev_epr_fail(ev_fail),
         .ev_accept(ev_acc), .ev_reject(ev_rej), .ev_ps_rdy(ev_rdy),
         .ev_get_sink_cap(ev_gsc), .ev_hard_reset_rx(ev_hrx), .ev_error(ev_err),
-        .req_idx(req_idx), .req_cur(req_cur), .req_cm(req_cm),
-        .rdo_send(rdo_send), .hard_reset_send(hr_send), .snk_caps_send(snk_caps)
+        .epr(epr), .req_idx(req_idx),
+        .rdo_send(rdo_send), .enter_send(enter_send), .ka_send(ka_send),
+        .hard_reset_send(hr_send), .snk_caps_send(snk_caps)
     );
 
     // ---------------- output enable and fault ----------------
     reg  fault;
-    wire out_en = attached && full && !standby && !fault;
+    wire avs    = (mode == 2'd2);
+    wire full   = avs && avs_5a;
+    wire out_en = attached && avs && !standby && !fault;
 
     always @(posedge clk) begin
         if (rst || !attached)          fault <= 1'b0;

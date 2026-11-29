@@ -17,7 +17,7 @@ module i2c_master #(
     input  wire [7:0] din,          // WRITE data
     input  wire       ack_send,     // READ: 1 = ACK this byte, 0 = NACK (last byte)
     output reg        busy,
-    output reg  [7:0] dout,         // READ data, valid when busy falls
+    output wire [7:0] dout,         // READ data, valid from busy falling to the next go
     output reg        scl_low,      // 1 = pull SCL low
     output reg        sda_low,      // 1 = pull SDA low
     input  wire       sda_in
@@ -37,6 +37,8 @@ module i2c_master #(
     reg          ack_r;
     reg [1:0]    sy;
 
+    assign dout = sh;               // sh is not touched after the 8th bit
+
     wire qt = (qc == Q - 1);
 
     always @(posedge clk) begin
@@ -48,7 +50,6 @@ module i2c_master #(
             qc      <= {QW{1'b0}};
             ph      <= 2'd0;
             bitn    <= 4'd0;
-            dout    <= 8'd0;
         end else if (!busy) begin
             if (go) begin
                 busy  <= 1'b1;
@@ -85,12 +86,8 @@ module i2c_master #(
                         // sample at the end of SCL high, so the 2-flop sync has settled
                         if (bitn < 4'd8) sh <= {sh[6:0], (op == C_READ) ? sy[1] : 1'b0};
                         scl_low <= 1'b1;
-                        if (bitn == 4'd8) begin
-                            busy <= 1'b0;
-                            dout <= sh;
-                        end else begin
-                            bitn <= bitn + 4'd1;
-                        end
+                        if (bitn == 4'd8) busy <= 1'b0;
+                        else              bitn <= bitn + 4'd1;
                     end
                 endcase
                 endcase

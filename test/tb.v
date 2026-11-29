@@ -1,8 +1,8 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-/* Testbench: the chip, a behavioral FUSB302B (fusb302_model.v) on its I2C
-   pins, and a charger policy (fake_source.v) behind the FUSB302B.
+/* Testbench: the chip, and a behavioral FUSB302B with a 140 W EPR charger
+   behind it (fusb302_model.v) on its I2C pins.
    cocotb (test.py) drives clk, rst_n, ena, ui_in and reads the outputs.
 */
 module tb ();
@@ -65,36 +65,10 @@ module tb ();
       .rst_n  (rst_n)     // not reset
   );
 
-  // ---------------- charger side ----------------
-  reg [31:0] tcnt = 0;
-  wire tick_1ms = (tcnt == TB_CLK_HZ / 1000 - 1);
-  always @(posedge clk) tcnt <= tick_1ms ? 0 : tcnt + 1;
-
-  reg charger_init = 1'b1;
-  initial #(2000) charger_init = 1'b0;
-
-  wire        src_rst, src_rdo_send, src_snk;
-  wire [31:0] src_rdo, src_snk_avs;
-  wire        c_caps, c_acc, c_rej, c_rdy, c_gsc, c_has;
-  wire [3:0]  c_pos;
-  wire [6:0]  c_i15, c_i20;
-
+  // ---------------- FUSB302B + EPR charger ----------------
   fusb302_model #(.CLK_HZ(TB_CLK_HZ)) phy (
       .clk(clk), .scl(scl), .sda(sda), .sda_low(m_sda_low),
-      .cc1_active(cc1_active),
-      .src_rst(src_rst), .src_rdo(src_rdo), .src_rdo_send(src_rdo_send),
-      .src_snk_caps(src_snk), .src_snk_avs(src_snk_avs),
-      .ev_caps(c_caps), .ev_accept(c_acc), .ev_reject(c_rej), .ev_ps_rdy(c_rdy),
-      .ev_get_sink_cap(c_gsc), .caps_i15(c_i15), .caps_i20(c_i20)
-  );
-
-  fake_source charger (
-      .clk(clk), .rst(charger_init || src_rst), .tick_1ms(tick_1ms),
-      .rdo(src_rdo), .rdo_send(src_rdo_send), .hard_reset(1'b0),
-      .snk_caps(src_snk), .snk_pdo_avs(src_snk_avs),
-      .ev_caps(c_caps), .ev_accept(c_acc), .ev_reject(c_rej), .ev_ps_rdy(c_rdy),
-      .ev_get_sink_cap(c_gsc),
-      .caps_has_avs(c_has), .caps_avs_pos(c_pos), .caps_i15(c_i15), .caps_i20(c_i20)
+      .cc1_active(cc1_active)
   );
 
 endmodule
