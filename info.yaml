@@ -3,7 +3,7 @@ project:
   title:        "USB PD AVS sink demo"      # Project title
   author:       "Jianqiang"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "USB PD 3.2 SPR AVS sink: drives a FUSB302B to turn an AVS USB-C charger into a 10.0-20.0 V, 3 A supply set in 0.5 V steps"      # One line description of what your project does
+  description:  "USB PD 3.2 SPR AVS sink: drives a FUSB302B to turn an AVS USB-C charger into a 9.0-20.0 V, 3 A supply set in 0.5 V steps"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     10000000       # Clock frequency in Hz (or 0 if not applicable)
 

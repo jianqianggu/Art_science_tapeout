@@ -1,7 +1,7 @@
 ## How it works
 
 This chip turns a USB-C charger that supports USB PD 3.2 SPR AVS (Adjustable
-Voltage Supply) into a bench-style supply: 10.0 V to 20.0 V in 0.5 V steps, at up
+Voltage Supply) into a bench-style supply: 9.0 V to 20.0 V in 0.5 V steps, at up
 to 3 A. It targets "40 W dynamic, 60 W max" chargers such as Apple's, which offer
 2.65 A / 2.0 A at first and only offer 3 A when the sink asks for it with the
 Capability Mismatch bit (USB PD R3.2 section 6.4.2.3).
@@ -14,13 +14,13 @@ onsemi FUSB302B on a daughterboard. The chip drives it over I2C (address 0x22,
    the plug orientation, enable automatic GoodCRC on the active CC line.
 2. Read each received packet from the RX FIFO and parse it as it streams in. In
    Source_Capabilities, find the SPR AVS APDO.
-3. Request AVS 10.0 V at 2.0 A with Capability Mismatch set, then wait for Accept
+3. Request AVS 9.0 V at 2.0 A with Capability Mismatch set, then wait for Accept
    and PS_RDY.
 4. Answer the charger's Get_Sink_Cap with 5 V fixed plus an SPR AVS APDO asking
    for 3 A in both ranges. The charger re-offers 3 A and the chip re-requests
-   10.0 V at 3.0 A. `FULL_3A` and `OUT_EN` go high.
+   9.0 V at 3.0 A. `FULL_3A` and `OUT_EN` go high.
 
-UP and DOWN then move the voltage in 0.5 V steps between 10.0 V and 20.0 V; the
+UP and DOWN then move the voltage in 0.5 V steps between 9.0 V and 20.0 V; the
 output stays on during these steps. The chip also handles Soft_Reset (Accept),
 unsupported messages (Not_Supported), failed transmissions and Hard Reset in both
 directions. A Reject or a timeout restarts negotiation with a Hard Reset. If the
@@ -31,15 +31,18 @@ current offer as a class (at least 3 A, at least 2 A, or less); the chip request
 3.0 A, 2.0 A or 1.0 A to match.
 
 The display shows the contract voltage on one digit: the volts above 10, with
-the decimal point meaning ".5".
+the decimal point meaning ".5". 9 V shows as `q` (the 9 shape without the bottom
+bar), so the normal `9` stays 19 V.
 
 | Voltage | Display |
 |---|---|
 | 0 V (no charger) | blank |
 | 5 V (before AVS) | `-` |
+| 9.0 V | `q` |
+| 9.5 V | `q.` |
 | 10.0 V | `0` |
-| 10.5 V | `0.` |
 | 13.5 V | `3.` |
+| 19.0 V | `9` |
 | 19.5 V | `9.` |
 | 20.0 V | `F` |
 | output fault | `E` |
@@ -55,11 +58,11 @@ chip is reset.
 You need the daughterboard on the bidirectional PMOD (`uio`).
 
 1. Set the clock to 10 MHz and press reset. Plug in the charger. `ATTACHED` goes
-   high and the display shows `-`, then `0` within about half a second.
+   high and the display shows `-`, then `q` within about half a second.
 2. `FULL_3A` and `OUT_EN` go high once the charger has re-offered 3 A. The output
-   terminals now carry 10.0 V.
-3. Press UP (`ui[0]`) to go up 0.5 V per press (`0.`, `1`, `1.` ... `F` = 20.0 V).
-   Press DOWN (`ui[1]`) to go back down to `0` (10.0 V).
+   terminals now carry 9.0 V.
+3. Press UP (`ui[0]`) to go up 0.5 V per press (`q.`, `0`, `0.` ... `F` = 20.0 V).
+   Press DOWN (`ui[1]`) to go back down to `q` (9.0 V).
 
 The buttons are sampled every 10 ms, so they need no external debouncing.
 

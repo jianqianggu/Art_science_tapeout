@@ -25,7 +25,7 @@ module tb_local;
                 7'b0111111: c = "0";  7'b0000110: c = "1";  7'b1011011: c = "2";
                 7'b1001111: c = "3";  7'b1100110: c = "4";  7'b1101101: c = "5";
                 7'b1111101: c = "6";  7'b0000111: c = "7";  7'b1111111: c = "8";
-                7'b1101111: c = "9";  7'b1110001: c = "F";  7'b1000000: c = "-";
+                7'b1101111: c = "9";  7'b1100111: c = "q";  7'b1110001: c = "F";  7'b1000000: c = "-";
                 7'b1111001: c = "E";  7'b0000000: c = " ";
                 default:    c = "?";
             endcase
@@ -88,22 +88,27 @@ module tb_local;
 
         // ---- caps at ~150 ms -> 10 V 2.65 A CM=1 -> Get_Sink_Cap -> 3 A ----
         wait_ms(185);
-        check("10.0 V, 2.0 A, CM=1", "0 ", 1'b0, 1'b0);
-        expect_int("first Request", tb.phy.last_rdo, 32'h54032028);
+        check("9.0 V, 2.0 A, CM=1", "q ", 1'b0, 1'b0);
+        expect_int("first Request", tb.phy.last_rdo, 32'h5402D028);
         wait_ms(400);
-        check("charger re-offered 3 A", "0 ", 1'b1, 1'b1);
+        check("charger re-offered 3 A", "q ", 1'b1, 1'b1);
         expect_int("Requests sent", tb.phy.n_req, 2);
         expect_int("Sink_Capabilities sent", tb.phy.n_snk, 1);
-        expect_int("3 A Request", tb.phy.last_rdo, 32'h5003203C);
+        expect_int("3 A Request", tb.phy.last_rdo, 32'h5002D03C);
 
         // ---- buttons ----
         press(0);
-        check("up -> 10.5 V", "0.", 1'b1, 1'b1);
-        expect_int("10.5 V Request", tb.phy.last_rdo, 32'h5003483C);
+        check("up -> 9.5 V", "q.", 1'b1, 1'b1);
+        expect_int("9.5 V Request", tb.phy.last_rdo, 32'h5002F83C);
+        press(0);
+        check("up -> 10.0 V", "0 ", 1'b1, 1'b1);
+        expect_int("10.0 V Request", tb.phy.last_rdo, 32'h5003203C);
         for (k = 0; k < 21; k = k + 1) press(0);
         check("up x21 -> 20.0 V", "F ", 1'b1, 1'b1);
         press(1);
         check("down -> 19.5 V", "9.", 1'b1, 1'b1);
+        press(1);
+        check("down -> 19.0 V", "9 ", 1'b1, 1'b1);
 
         // ---- eFuse fault ----
         tb.fault_n = 1'b0; wait_ms(2); tb.fault_n = 1'b1; wait_ms(2);
@@ -130,28 +135,28 @@ module tb_local;
         tb.phy.vbus = 1'b1;
         wait_ms(1500);
         expect_int("sink Hard Reset after no caps", tb.phy.n_hr_sent, 1);
-        check("renegotiated after replug", "0 ", 1'b1, 1'b1);
+        check("renegotiated after replug", "q ", 1'b1, 1'b1);
 
         // ---- a Request the charger never acknowledges -> Hard Reset ----
         tb.phy.fail_tx = 1'b1;
         press(0);
         wait_ms(900);
         expect_int("Hard Reset after RETRYFAIL", tb.phy.n_hr_sent, 2);
-        check("recovered after RETRYFAIL", "0 ", 1'b1, 1'b1);
+        check("recovered after RETRYFAIL", "q ", 1'b1, 1'b1);
 
         // ---- charger-initiated Hard Reset ----
         press(0); press(0);
-        check("at 11.0 V", "1 ", 1'b1, 1'b1);
+        check("at 10.0 V", "0 ", 1'b1, 1'b1);
         tb.phy.charger_hard_reset(1'b0);
         wait_ms(900);
-        check("recovered after charger Hard Reset", "0 ", 1'b1, 1'b1);
+        check("recovered after charger Hard Reset", "q ", 1'b1, 1'b1);
 
         // ---- other plug orientation ----
         tb.phy.vbus = 1'b0; wait_ms(20);
         tb.cc1_active = 1'b0;
         tb.phy.charger_hard_reset(1'b1);
         wait_ms(1200);
-        check("CC2 orientation", "0 ", 1'b1, 1'b1);
+        check("CC2 orientation", "q ", 1'b1, 1'b1);
 
         expect_int("model protocol errors", tb.phy.errors, 0);
         if (errors == 0) $display("\nPASS: all checks passed");

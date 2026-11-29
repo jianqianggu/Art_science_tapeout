@@ -3,17 +3,18 @@
 // tt_um_jianqianggu_avs_sink.v - Tiny Tapeout top: USB PD SPR AVS sink
 //
 // Turns a USB-C charger with SPR AVS (e.g. Apple 40 W Dynamic / 60 W max) into
-// an adjustable 10.0-20.0 V, 3 A supply. A FUSB302B on the daughterboard does
+// an adjustable 9.0-20.0 V, 3 A supply. A FUSB302B on the daughterboard does
 // the USB PD PHY; this chip drives it over I2C and runs the sink policy:
-//   5 V default -> AVS 10.0 V at 2.0 A with Capability Mismatch (2.65 A offered)
-//   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 10.0 V @ 3.0 A.
+//   5 V default -> AVS 9.0 V at 2.0 A with Capability Mismatch (2.65 A offered)
+//   -> charger asks Get_Sink_Cap, re-offers 3 A -> AVS 9.0 V @ 3.0 A.
 // Compact 1x1 build: voltage as a 0.5 V step index, currents as 3/2/1 A
 // classes, 10 ms policy timers, Reject or timeout -> Hard Reset.
 // UP / DOWN then move the voltage in 0.5 V steps. OUT_EN switches the
-// daughterboard's eFuse on only in the 3 A contract and not during steps.
+// daughterboard's eFuse on only in the 3 A contract, and keeps it off during the
+// first 5 V -> AVS transition.
 //
 // Display (one digit on uo_out): volts above 10, dp = ".5"
-//   "0" = 10.0 V, "3." = 13.5 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
+//   "q" = 9.0 V, "0" = 10.0 V, "3." = 13.5 V, "9" = 19.0 V, "F" = 20.0 V, "-" = 5 V, blank = 0 V,
 //   "E" = output fault (FAULT_N went low), cleared by unplugging or reset
 //
 // uio: [0] SCL, [1] SDA (open drain, 4.7k pull-ups on the daughterboard),
