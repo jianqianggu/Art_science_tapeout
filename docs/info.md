@@ -24,7 +24,7 @@ onsemi FUSB302B on the daughterboard. The chip drives it over I2C (address 0x22,
    AUTO_CRC and the transmitter on the active CC line.
 3. Poll the FUSB302B, read each received packet from its RX FIFO and parse it
    as it streams in. In Source_Capabilities it finds the SPR AVS APDO.
-4. Request AVS 10.0 V with Capability Mismatch set (2.65 A offered), wait for
+4. Request AVS 10.0 V at 2.0 A with Capability Mismatch set (2.65 A offered), wait for
    Accept and PS_RDY.
 5. Answer the charger's Get_Sink_Cap with 5 V fixed + an SPR AVS APDO asking for
    3 A in both ranges (`0xE004B12C`). The charger re-offers 3 A and the chip
@@ -53,6 +53,11 @@ above 10, with the decimal point meaning ".5".
 turns it off while the voltage is changing (`LOAD_STANDBY`). If the eFuse pulls
 `FAULT_N` low while the output is on, the chip latches a fault: output off and
 `E` on the display until the charger is unplugged or the chip is reset.
+
+To fit a single tile, the voltage is kept as a 0.5 V step index and the charger's
+current offer as a class (at least 3 A, at least 2 A, or less): the chip requests
+3.0 A, 2.0 A or 1.0 A to match. A Reject or a timeout restarts negotiation with
+a Hard Reset.
 
 ## How to test
 

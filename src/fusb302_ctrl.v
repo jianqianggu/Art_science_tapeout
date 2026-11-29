@@ -35,8 +35,8 @@ module fusb302_ctrl #(
     output reg         ev_caps,
     output reg         caps_has_avs,
     output reg  [3:0]  caps_avs_pos,
-    output reg  [9:0]  caps_i15,          // 10 mA units (as in the APDO)
-    output reg  [9:0]  caps_i20,
+    output reg  [1:0]  caps_cur15,        // current class 9-15 V: 3 >= 3 A, 2 >= 2 A, 1 less
+    output reg  [1:0]  caps_cur20,        // current class 15-20 V
     output reg         ev_accept,
     output reg         ev_reject,
     output reg         ev_ps_rdy,
@@ -45,13 +45,18 @@ module fusb302_ctrl #(
     output reg         ev_error,
 
     // From avs_sink_fsm
-    input  wire [31:0] rdo,
+    input  wire [4:0]  req_idx,           // Request: voltage step (0 = 10.0 V, 0.5 V steps)
+    input  wire [1:0]  req_cur,           //          current class (3 = 3 A, 2 = 2 A, 1 = 1 A)
+    input  wire        req_cm,            //          Capability Mismatch
     input  wire        rdo_send,
     input  wire        hard_reset_send,
-    input  wire        snk_caps_send,
-    input  wire [31:0] snk_pdo_5v,
-    input  wire [31:0] snk_pdo_avs
+    input  wire        snk_caps_send
 );
+
+    // Sink_Capabilities: Fixed 5 V 3 A (Higher Capability set) and an SPR AVS
+    // APDO asking for 3 A in both ranges
+    localparam [31:0] SNK_PDO_5V  = 32'h1001912C;
+    localparam [31:0] SNK_PDO_AVS = 32'hE004B12C;
 
     // ------------------------------------------------------------------
     // I2C master
@@ -108,7 +113,6 @@ module fusb302_ctrl #(
     reg [1:0] tx_kind;
     reg [2:0] tx_id;         // MessageIDCounter
     reg       tx_busy;       // waiting for I_TXSENT / I_RETRYFAIL / I_HARDSENT
-    reg [3:0] tx_to;         // ms watchdog for tx_busy
     reg       req_p, snk_p, acc_p, ns_p, hr_p;
 
     // RX parse
@@ -116,10 +120,10 @@ module fusb302_ctrl #(
     reg [4:0] h_type;
     reg [2:0] h_id, h_ndo;
     reg       h_ext;
-    reg [9:0] t_i15, t_i20;
+    reg [7:0] t_lo;          // APDO byte 0 (low bits of the 15-20 V current)
+    reg [5:0] t_15lo;        // APDO byte 1 bits 7:2 (low bits of the 9-15 V current)
+    reg [1:0] t_c20;         // 15-20 V class, known after byte 1
     reg       found;
-    reg [2:0] rx_id;
-    reg       rx_v;
 
     // ------------------------------------------------------------------
     // Transaction descriptor for the current driver state
@@ -168,7 +172,12 @@ module fusb302_ctrl #(
 
     reg  [5:0] bidx;
     wire [5:0] tk = bidx - 6'd7;                     // index after the header
-    wire [31:0] tx_dw = (tx_kind == K_REQ) ? rdo : tk[2] ? snk_pdo_avs : snk_pdo_5v;
+    // AVS RDO (Table 6.26): voltage in 25 mV units = 400 + 20 x step,
+    // current in 50 mA units = 20 / 40 / 60 for 1 / 2 / 3 A
+    wire [11:0] v25    = 12'd400 + {3'd0, req_idx, 4'd0} + {5'd0, req_idx, 2'd0};
+    wire [6:0]  cur50  = (req_cur == 2'd3) ? 7'd60 : (req_cur == 2'd2) ? 7'd40 : 7'd20;
+    wire [31:0] rdo_w  = {caps_avs_pos, 1'b0, req_cm, 5'd0, v25, 2'b00, cur50};   // 4+1+1+5+12+2+7
+    wire [31:0] tx_dw  = (tx_kind == K_REQ) ? rdo_w : tk[2] ? SNK_PDO_AVS : SNK_PDO_5V;
     reg  [7:0] tx_byte;
     always @(*) begin
         if (bidx < 6'd3)       tx_byte = 8'h12;                       // SOP1
@@ -242,9 +251,14 @@ module fusb302_ctrl #(
     // Parse helpers
     // ------------------------------------------------------------------
     wire       h_ctrl = !h_ext && (h_ndo == 3'd0);
-    wire       dup    = rx_v && (h_id == rx_id) && !(h_ctrl && h_type == 5'h0D);
     wire [5:0] dk     = bidx - 6'd3;                 // data byte index
-    wire       caps_msg = sop_ok && !h_ext && (h_type == 5'h01) && (h_ndo != 3'd0) && !dup;
+    wire       caps_msg = sop_ok && !h_ext && (h_type == 5'h01) && (h_ndo != 3'd0);
+
+    // Current class of a 10-bit APDO current (10 mA units)
+    function [1:0] cls;
+        input [9:0] i;
+        cls = (i >= 10'd300) ? 2'd3 : (i >= 10'd200) ? 2'd2 : 2'd1;
+    endfunction
 
     // ------------------------------------------------------------------
     // Main
@@ -264,22 +278,14 @@ module fusb302_ctrl #(
 
         if (tick_1ms && wcnt != 2'd3) wcnt <= wcnt + 2'd1;
 
-        if (tick_1ms && tx_busy) begin
-            tx_to <= tx_to + 4'd1;
-            if (tx_to == 4'd15) begin                // no completion seen: give up
-                tx_busy  <= 1'b0;
-                ev_error <= 1'b1;
-            end
-        end
-
         if (rst) begin
             d_st         <= D_SWRES;
             e_st         <= E_IDLE;
             attached     <= 1'b0;
             caps_has_avs <= 1'b0;
             caps_avs_pos <= 4'd0;
-            caps_i15     <= 10'd0;
-            caps_i20     <= 10'd0;
+            caps_cur15   <= 2'd1;
+            caps_cur20   <= 2'd1;
             cc2          <= 1'b0;
             bc1          <= 2'd0;
             bc_last      <= 2'd0;
@@ -290,7 +296,6 @@ module fusb302_ctrl #(
             tx_kind      <= K_ACC;
             tx_id        <= 3'd0;
             tx_busy      <= 1'b0;
-            tx_to        <= 4'd0;
             {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
             bidx         <= 6'd0;
             rd_wait      <= 1'b0;
@@ -299,11 +304,10 @@ module fusb302_ctrl #(
             h_id         <= 3'd0;
             h_ndo        <= 3'd0;
             h_ext        <= 1'b0;
-            t_i15        <= 10'd0;
-            t_i20        <= 10'd0;
+            t_lo         <= 8'd0;
+            t_15lo       <= 6'd0;
+            t_c20        <= 2'd1;
             found        <= 1'b0;
-            rx_id        <= 3'd0;
-            rx_v         <= 1'b0;
         end else begin
             // ---------------- transaction engine ----------------
             case (e_st)
@@ -342,16 +346,19 @@ module fusb302_ctrl #(
                             h_id  <= i_dout[3:1];
                             found <= 1'b0;
                         end
-                        if (bidx >= 6'd3 && dk < {1'b0, h_ndo, 2'b00}) begin
+                        if (bidx >= 6'd3 && dk < {1'b0, h_ndo, 2'b00} && !found) begin
                             case (dk[1:0])
-                                2'd0: t_i20[7:0] <= i_dout;
-                                2'd1: begin t_i20[9:8] <= i_dout[1:0]; t_i15[5:0] <= i_dout[7:2]; end
-                                2'd2: t_i15[9:6] <= i_dout[3:0];
+                                2'd0: t_lo <= i_dout;
+                                2'd1: begin
+                                    t_c20  <= cls({i_dout[1:0], t_lo});     // 15-20 V current
+                                    t_15lo <= i_dout[7:2];
+                                end
+                                2'd2: t_lo[1:0] <= cls({i_dout[3:0], t_15lo});   // 9-15 V class
                                 default:
-                                    // SPR AVS APDO: B31..30 = 11, B29..28 = 10
+                                    // SPR AVS APDO: B31..30 = 11, B29..28 = 10; keep the first
                                     if (caps_msg && i_dout[7:4] == 4'hE) begin
-                                        caps_i15     <= t_i15;
-                                        caps_i20     <= t_i20;
+                                        caps_cur15   <= t_lo[1:0];
+                                        caps_cur20   <= t_c20;
                                         caps_avs_pos <= {1'b0, dk[4:2]} + 4'd1;
                                         found        <= 1'b1;
                                     end
@@ -403,8 +410,8 @@ module fusb302_ctrl #(
                     D_CFG2:  d_st <= D_CFG3;
                     D_CFG3:  d_st <= D_PDRST;
                     D_PDRST: begin attached <= 1'b1; d_st <= D_IDLE; end
-                    D_HRST:  begin tx_busy <= 1'b1; tx_to <= 4'd0; d_st <= D_IDLE; end
-                    D_TX:    begin tx_busy <= 1'b1; tx_to <= 4'd0; d_st <= D_IDLE; end
+                    D_HRST:  begin tx_busy <= 1'b1; d_st <= D_IDLE; end
+                    D_TX:    begin tx_busy <= 1'b1; d_st <= D_IDLE; end
 
                     D_POLL: begin
                         if (!vbus_last) begin                // VBUS gone: detached
@@ -412,12 +419,10 @@ module fusb302_ctrl #(
                             tx_busy  <= 1'b0;
                             {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
                             tx_id    <= 3'd0;               // new attach: counters restart
-                            rx_v     <= 1'b0;
                             d_st     <= D_WAITV;
                         end else if (f_hr || f_hs) begin     // Hard Reset received or sent
                             if (f_hr) ev_hard_reset_rx <= 1'b1;
                             tx_id    <= 3'd0;
-                            rx_v     <= 1'b0;
                             tx_busy  <= 1'b0;
                             {req_p, snk_p, acc_p, ns_p, hr_p} <= 5'b0;
                             d_st     <= D_PDRST;
@@ -430,9 +435,7 @@ module fusb302_ctrl #(
 
                     D_FIFO: begin
                         d_st <= D_IDLE;
-                        if (sop_ok && !(h_ctrl && h_type == 5'h01) && !dup) begin   // skip GoodCRC, repeats
-                            rx_id <= h_id;
-                            rx_v  <= 1'b1;
+                        if (sop_ok && !(h_ctrl && h_type == 5'h01)) begin   // skip GoodCRC
                             if (h_ext) ns_p <= 1'b1;
                             else if (!h_ctrl) begin
                                 if (h_type == 5'h01) begin   // Source_Capabilities
@@ -447,10 +450,9 @@ module fusb302_ctrl #(
                                     5'h06: ev_ps_rdy       <= 1'b1;
                                     5'h08: ev_get_sink_cap <= 1'b1;
                                     5'h05: ;                          // Ping: ignore
-                                    5'h0D: begin                      // Soft_Reset: Accept, IDs to 0
+                                    5'h0D: begin                      // Soft_Reset: Accept, ID to 0
                                         acc_p <= 1'b1;
                                         tx_id <= 3'd0;
-                                        rx_v  <= 1'b0;
                                     end
                                     default: ns_p <= 1'b1;
                                 endcase

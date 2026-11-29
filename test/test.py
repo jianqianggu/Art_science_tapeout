@@ -75,10 +75,10 @@ async def test_negotiation_and_buttons(dut):
     """Mismatch unlock to 3 A through the FUSB302B, then 0.5 V steps."""
     await start(dut)
 
-    await wait_ms(dut, 200)          # caps at ~150 ms -> 10.0 V at 2.65 A, CM = 1
+    await wait_ms(dut, 200)          # caps at ~150 ms -> 10.0 V at 2.0 A, CM = 1
     assert display(dut) == "0"
     assert pin(dut, FULL_3A) == 0
-    assert int(dut.phy.last_rdo.value) == 0x54032035
+    assert int(dut.phy.last_rdo.value) == 0x54032028
 
     await wait_ms(dut, 400)          # Get_Sink_Cap, 3 A re-offered, re-request
     assert display(dut) == "0"

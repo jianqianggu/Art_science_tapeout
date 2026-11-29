@@ -88,8 +88,8 @@ module tb_local;
 
         // ---- caps at ~150 ms -> 10 V 2.65 A CM=1 -> Get_Sink_Cap -> 3 A ----
         wait_ms(185);
-        check("10.0 V, 2.65 A, CM=1", "0 ", 1'b0, 1'b0);
-        expect_int("first Request", tb.phy.last_rdo, 32'h54032035);
+        check("10.0 V, 2.0 A, CM=1", "0 ", 1'b0, 1'b0);
+        expect_int("first Request", tb.phy.last_rdo, 32'h54032028);
         wait_ms(400);
         check("charger re-offered 3 A", "0 ", 1'b1, 1'b1);
         expect_int("Requests sent", tb.phy.n_req, 2);
