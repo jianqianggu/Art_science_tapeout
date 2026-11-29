@@ -45,7 +45,7 @@ module fusb302_ctrl #(
     output reg         ev_error,
 
     // From avs_sink_fsm
-    input  wire [4:0]  req_idx,           // Request: voltage step (0 = 10.0 V, 0.5 V steps)
+    input  wire [4:0]  req_idx,           // Request: voltage step (0 = 9.0 V, 0.5 V steps)
     input  wire [1:0]  req_cur,           //          current class (3 = 3 A, 2 = 2 A, 1 = 1 A)
     input  wire        req_cm,            //          Capability Mismatch
     input  wire        rdo_send,
@@ -172,9 +172,9 @@ module fusb302_ctrl #(
 
     reg  [5:0] bidx;
     wire [5:0] tk = bidx - 6'd7;                     // index after the header
-    // AVS RDO (Table 6.26): voltage in 25 mV units = 400 + 20 x step,
+    // AVS RDO (Table 6.26): voltage in 25 mV units = 360 + 20 x step (9.0 V + 0.5 V x step),
     // current in 50 mA units = 20 / 40 / 60 for 1 / 2 / 3 A
-    wire [11:0] v25    = 12'd400 + {3'd0, req_idx, 4'd0} + {5'd0, req_idx, 2'd0};
+    wire [11:0] v25    = 12'd360 + {3'd0, req_idx, 4'd0} + {5'd0, req_idx, 2'd0};
     wire [6:0]  cur50  = (req_cur == 2'd3) ? 7'd60 : (req_cur == 2'd2) ? 7'd40 : 7'd20;
     wire [31:0] rdo_w  = {caps_avs_pos, 1'b0, req_cm, 5'd0, v25, 2'b00, cur50};   // 4+1+1+5+12+2+7
     wire [31:0] tx_dw  = (tx_kind == K_REQ) ? rdo_w : tk[2] ? SNK_PDO_AVS : SNK_PDO_5V;

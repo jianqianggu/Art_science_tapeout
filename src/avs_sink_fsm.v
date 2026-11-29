@@ -5,10 +5,11 @@
 // Unlocks the full 3 A SPR AVS range of a "40 W dynamic" Managed Capability
 // charger (e.g. Apple A3365): request with Capability Mismatch set while the
 // offer is below 3 A, answer Get_Sink_Cap, re-request once 3 A is offered
-// (R3.2 6.4.2.3). UP / DOWN move the voltage in 0.5 V steps, 10.0 - 20.0 V.
+// (R3.2 6.4.2.3). UP / DOWN move the voltage in 0.5 V steps, 9.0 - 20.0 V
+// (the whole SPR AVS range). It starts at 9.0 V.
 //
 // Compact encoding:
-//   voltage: 5-bit step index, 0 = 10.0 V ... 20 = 20.0 V (0.5 V per step)
+//   voltage: 5-bit step index, 0 = 9.0 V ... 22 = 20.0 V (0.5 V per step)
 //   current: class per AVS range, 3 = offer >= 3 A, 2 = >= 2 A, 1 = less;
 //            we request 3.0 A, 2.0 A or 1.0 A to match (never more than offered)
 //   timers:  10 ms ticks
@@ -25,8 +26,8 @@ module avs_sink_fsm #(
     parameter integer T_PS_TRANS   = 80,    // 800 ms: > tAvsSrcTransLarge (700 ms)
     parameter integer T_HARD_RESET = 100,   // 1 s VBUS off / recover
     parameter integer T_NO_AVS     = 3000,  // 30 s on 5 V without AVS, then Hard Reset
-    parameter [4:0]   IDX_START    = 5'd0,  // 10.0 V
-    parameter [4:0]   IDX_MAX      = 5'd20  // 20.0 V
+    parameter [4:0]   IDX_START    = 5'd0,  // 9.0 V
+    parameter [4:0]   IDX_MAX      = 5'd22  // 20.0 V
 )(
     input  wire       clk,
     input  wire       rst,
@@ -57,7 +58,7 @@ module avs_sink_fsm #(
 
     // contract
     output reg  [1:0] mode,             // 0 no power, 1 5 V default, 2 AVS
-    output reg  [4:0] v_idx,            // AVS voltage step of the contract
+    output reg  [4:0] v_idx,            // AVS voltage step of the contract (0 = 9.0 V)
     output reg        full,             // contract at 3 A
     output reg        load_standby,     // hold the load off: voltage changing
     output reg  [3:0] state
@@ -72,9 +73,9 @@ module avs_sink_fsm #(
     reg [4:0]  goal;
     wire       tmr_expired = tmr_run && (tmr == 12'd0);
 
-    // Current class at the goal voltage. 15.0 V (step 10) may use either range.
-    wire [1:0] cls = (goal < 5'd10) ? cur15 :
-                     (goal > 5'd10) ? cur20 : ((cur15 > cur20) ? cur15 : cur20);
+    // Current class at the goal voltage. 15.0 V (step 12) may use either range.
+    wire [1:0] cls = (goal < 5'd12) ? cur15 :
+                     (goal > 5'd12) ? cur20 : ((cur15 > cur20) ? cur15 : cur20);
 
     task start_timer;
         input integer t;

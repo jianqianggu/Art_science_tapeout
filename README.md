@@ -1,10 +1,10 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# USB PD AVS sink: a USB-C charger as a 10-20 V bench supply
+# USB PD AVS sink: a USB-C charger as a 9-20 V bench supply
 
 A Tiny Tapeout chip (GF180, one 1x1 tile) that turns a USB-C charger with
 **USB PD 3.2 SPR AVS** (Adjustable Voltage Supply) into an adjustable supply:
-**10.0 V to 20.0 V in 0.5 V steps, up to 3 A**, set with two buttons and shown on
+**9.0 V to 20.0 V in 0.5 V steps, up to 3 A** (the whole SPR AVS range), set with two buttons and shown on
 the demo board's 7-segment display.
 
 It is written for "40 W dynamic, 60 W max" chargers such as Apple's 40 W Dynamic
@@ -38,13 +38,13 @@ sequenceDiagram
     S->>F: I2C: reset, power up, measure CC1/CC2, AUTO_CRC on the active CC
     C->>F: Source_Capabilities (AVS 9-15 V 2.65 A, 15-20 V 2.0 A)
     F->>S: RX FIFO (FUSB302B already sent GoodCRC)
-    S->>F: Request: AVS 10.0 V, 2.0 A, Capability Mismatch
+    S->>F: Request: AVS 9.0 V, 2.0 A, Capability Mismatch
     F->>C: Request
-    C->>F: Accept, then PS_RDY (VBUS = 10.0 V)
+    C->>F: Accept, then PS_RDY (VBUS = 9.0 V)
     C->>F: Get_Sink_Cap
     S->>F: Sink_Capabilities: 5 V fixed + AVS APDO asking 3 A (0xE004B12C)
     C->>F: Source_Capabilities (AVS 3.0 A / 3.0 A)
-    S->>F: Request: AVS 10.0 V, 3.0 A
+    S->>F: Request: AVS 9.0 V, 3.0 A
     C->>F: Accept, PS_RDY
     Note over S: FULL_3A and OUT_EN high: output on
     Note over S: UP / DOWN: Request the next 0.5 V step
@@ -111,8 +111,9 @@ flowchart TB
 
 Compact encodings used to fit one tile:
 
-- **Voltage** is a 5-bit step index: 0 = 10.0 V, 1 = 10.5 V ... 20 = 20.0 V. The
-  Request voltage field is 400 + 20 x step (25 mV units).
+- **Voltage** is a 5-bit step index: 0 = 9.0 V, 1 = 9.5 V ... 22 = 20.0 V. The
+  Request voltage field is 360 + 20 x step (25 mV units). After plugging in, the
+  chip starts at 9.0 V.
 - **Charger current** per AVS range is kept as a class: 3 = at least 3 A, 2 = at
   least 2 A, 1 = less. The chip requests 3.0 A, 2.0 A or 1.0 A to match, and sets
   Capability Mismatch whenever it is not 3 A.
@@ -196,9 +197,18 @@ stateDiagram-v2
 | `uo[7]` | display decimal point (".5 V") |
 | `uio[0..7]` | daughterboard, see the interface table above |
 
-Display: the digit is the number of volts above 10 and the decimal point means
-".5": `0` = 10.0 V, `3.` = 13.5 V, `F` = 20.0 V. `-` = 5 V default (no AVS
-contract yet), blank = no charger, `E` = output fault.
+Display: the decimal point means ".5"; the digit is the volts above 10, with
+two special shapes:
+
+| Display | Voltage |
+|---|---|
+| `q` / `q.` | 9.0 V / 9.5 V (`q` is the 9 shape without the bottom bar) |
+| `0` ... `8.` | 10.0 V ... 18.5 V |
+| `9` / `9.` | 19.0 V / 19.5 V (normal 9, with the bottom bar) |
+| `F` | 20.0 V |
+| `-` | 5 V default (no AVS contract yet) |
+| blank | no charger |
+| `E` | output fault |
 
 ## Build results
 

@@ -20,7 +20,7 @@ CYCLES_PER_MS = 10_000 if GL else 1_000
 # uo_out[6:0] = segments a..g, uo_out[7] = decimal point (".5")
 SEGMENTS = {
     0x3F: "0", 0x06: "1", 0x5B: "2", 0x4F: "3", 0x66: "4",
-    0x6D: "5", 0x7D: "6", 0x07: "7", 0x7F: "8", 0x6F: "9",
+    0x6D: "5", 0x7D: "6", 0x07: "7", 0x7F: "8", 0x6F: "9", 0x67: "q",
     0x71: "F", 0x40: "-", 0x79: "E", 0x00: " ",
 }
 
@@ -75,20 +75,22 @@ async def test_negotiation_and_buttons(dut):
     """Mismatch unlock to 3 A through the FUSB302B, then 0.5 V steps."""
     await start(dut)
 
-    await wait_ms(dut, 200)          # caps at ~150 ms -> 10.0 V at 2.0 A, CM = 1
-    assert display(dut) == "0"
+    await wait_ms(dut, 200)          # caps at ~150 ms -> 9.0 V at 2.0 A, CM = 1
+    assert display(dut) == "q"       # 9.0 V
     assert pin(dut, FULL_3A) == 0
-    assert int(dut.phy.last_rdo.value) == 0x54032028
+    assert int(dut.phy.last_rdo.value) == 0x5402D028
 
     await wait_ms(dut, 400)          # Get_Sink_Cap, 3 A re-offered, re-request
-    assert display(dut) == "0"
+    assert display(dut) == "q"
     assert pin(dut, FULL_3A) == 1
     assert pin(dut, OUT_EN) == 1
-    assert int(dut.phy.last_rdo.value) == 0x5003203C
+    assert int(dut.phy.last_rdo.value) == 0x5002D03C
 
     await press(dut, 0)
-    assert display(dut) == "0."      # 10.5 V
-    assert int(dut.phy.last_rdo.value) == 0x5003483C
+    assert display(dut) == "q."      # 9.5 V
+    assert int(dut.phy.last_rdo.value) == 0x5002F83C
+    await press(dut, 0)
+    assert display(dut) == "0"       # 10.0 V
     for _ in range(21):
         await press(dut, 0)
     assert display(dut) == "F"       # 20.0 V, stays there

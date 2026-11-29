@@ -25,7 +25,7 @@ negotiation logic is on the chip.
 
 | Parameter | Value | Why |
 |---|---|---|
-| VBUS operating range | 5 V default, then 10.0-20.0 V (AVS), +/-5 % at the source | SPR AVS voltage range and tolerance (USB PD R3.2 Table 10.9) |
+| VBUS operating range | 5 V default, then 9.0-20.0 V (AVS), +/-5 % at the source | SPR AVS voltage range and tolerance (USB PD R3.2 Table 10.9) |
 | VBUS max with tolerance | 21 V | 20 V + 5 % |
 | Components on VBUS / output | rated 30 V or more (capacitors 35 V or 50 V) | margin over 21 V |
 | Output current | up to 3.0 A continuous | the 3 A AVS contract |
@@ -50,7 +50,7 @@ flowchart LR
     TVS --> CIN["C_in<br/>4.7 µF 50 V"]
     CIN --> EF["eFuse<br/>ILIM ~2.9 A"]
     EF --> COUT["C_out<br/>up to 47 µF 35 V"]
-    COUT --> OUT["Output terminals<br/>10.0-20.0 V, 3 A"]
+    COUT --> OUT["Output terminals<br/>9.0-20.0 V, 3 A"]
     CC1 --> OVP["CC OVP / ESD"]
     CC2 --> OVP
     OVP --> CR["2 x 330 pF C0G"]
@@ -135,9 +135,9 @@ schematic for the VCONN pin.
 |---|---|---|---|
 | Charger plugged in | resets the FUSB302B, waits for VBUSOK | Rd on both CC pins, measures VBUS | 5 V on VBUS, eFuse off |
 | ~10 ms | measures CC1/CC2, enables AUTO_CRC on the active CC; `ATTACHED` high | | |
-| ~150 ms | receives Source_Capabilities, requests 10.0 V at 2.0 A with Capability Mismatch | sends GoodCRC, sends the Request | VBUS ramps 5 V to 10 V |
+| ~150 ms | receives Source_Capabilities, requests 9.0 V at 2.0 A with Capability Mismatch | sends GoodCRC, sends the Request | VBUS ramps 5 V to 9 V |
 | ~200 ms | answers Get_Sink_Cap (3 A wanted) | | |
-| ~450 ms | re-requests 10.0 V at 3.0 A; `FULL_3A` and `OUT_EN` high | | eFuse turns on: output = 10.0 V |
+| ~450 ms | re-requests 9.0 V at 3.0 A; `FULL_3A` and `OUT_EN` high | | eFuse turns on: output = 9.0 V |
 | UP / DOWN | requests the next 0.5 V step | | VBUS (and output) follow; output stays on |
 | Overload | `FAULT_N` low: `OUT_EN` low, display `E` | | eFuse limits, then turns off |
 | Unplugged | detach after VBUS drops; fault cleared | | output discharges through R6 |
@@ -152,11 +152,11 @@ may then draw at most 500 mA (iSnkStdby).
    set the clock to 10 MHz. Check 3.3 V on the FUSB302B. `ATTACHED` stays low, the
    display is blank, `OUT_EN` is low.
 2. **Charger, no load:** plug in an SPR AVS charger. `ATTACHED` goes high, the
-   display shows `-` then `0`, and `FULL_3A` and `OUT_EN` go high within about a
-   second. The output reads 10.0 V +/-5 %.
+   display shows `-` then `q`, and `FULL_3A` and `OUT_EN` go high within about a
+   second. The output reads 9.0 V +/-5 % (display `q`).
 3. **Steps:** press UP; the output steps 0.5 V per press up to 20.0 V (`F`), and
    DOWN steps back.
-4. **Load:** with an electronic load, draw 1 A, 2 A, then 2.8 A at 10 V and 20 V.
+4. **Load:** with an electronic load, draw 1 A, 2 A, then 2.8 A at 9 V and 20 V.
    Check the eFuse and connector temperatures.
 5. **Fault:** raise the load past the eFuse limit (or short the output through the
    load). The eFuse trips, `OUT_EN` drops, the display shows `E`. Unplug the
