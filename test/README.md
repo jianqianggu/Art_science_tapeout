@@ -1,47 +1,52 @@
-# Sample testbench for a Tiny Tapeout project
+# Tests
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
+## Files
 
-## Setting up
+| File | What it is |
+|---|---|
+| `tb.v` | Testbench top: the chip, a behavioral FUSB302B on its I2C pins, and a charger policy behind it |
+| `fusb302_model.v` | Behavioral FUSB302B: I2C slave at 0x22, registers, read-clear interrupts, RX/TX FIFOs and tokens. Checks every packet the chip sends (framing, header revision and roles, MessageID sequence, TXCC on the active CC) |
+| `fake_source.v` | Charger policy: a "40 W dynamic" source that offers AVS 2.65 A / 2.0 A, asks Get_Sink_Cap after a Capability Mismatch, and re-offers 3 A if the sink asks for it |
+| `test.py` | cocotb tests run by CI |
+| `tb_local.v` | The full scenario as a plain Icarus testbench (no cocotb needed) |
 
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
-
-## How to run
-
-To run the RTL simulation:
+## cocotb (what CI runs)
 
 ```sh
 make -B
 ```
 
-To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v`.
+- `test_attach` (RTL and gate level): after reset the chip configures the
+  FUSB302B, finds CC1, and shows `-` on the 5 V default contract.
+- `test_negotiation_and_buttons` (RTL): Capability Mismatch unlock to 3 A with
+  the exact Request words, 0.5 V steps up to `F` and back, and an eFuse fault.
 
-Then run:
+RTL runs with `CLK_HZ` = 1 MHz (set in `tb.v`) to keep the test short; the gate
+level netlist is built for 10 MHz.
+
+Gate level: harden the project, copy the netlist to `gate_level_netlist.v`, then
 
 ```sh
 make -B GATES=yes
 ```
 
-If you wish to save the waveform in VCD format instead of FST format, edit tb.v to use `$dumpfile("tb.vcd");` and then run:
+## Full local scenario
 
 ```sh
-make -B FST=
+iverilog -g2012 -o sim_local -s tb_local -s tb tb_local.v tb.v fusb302_model.v fake_source.v ../src/*.v
+vvp sim_local
 ```
 
-This will generate `tb.vcd` instead of `tb.fst`.
+Besides the cocotb checks it covers Not_Supported for a vendor message, GoodCRC
+filtering, Soft_Reset (Accept with MessageID 0), unplug and replug (the chip
+sends Hard Reset when the charger stays silent), a transmission that is never
+acknowledged, a charger Hard Reset, and the CC2 plug orientation. It ends with
+`PASS: all checks passed`.
 
-## How to view the waveform file
-
-Using GTKWave
+## Waveforms
 
 ```sh
 gtkwave tb.fst tb.gtkw
 ```
 
-Using Surfer
-
-```sh
-surfer tb.fst
-```
+or `surfer tb.fst`.
