@@ -74,13 +74,17 @@ in the project repository:
 - USB-C receptacle (VBUS, GND, CC1, CC2) and an onsemi FUSB302BMPX
   (JLCPCB/LCSC C132291), powered from the PMOD 3.3 V, with 4.7 kΩ pull-ups on
   SCL (`uio[0]`) and SDA (`uio[1]`). INT_N goes to `uio[2]` (not used).
-- Protection: CC over-voltage protection (the FUSB302B CC pins are rated 6 V)
-  and a TVS on VBUS that clamps below 28 V. At most 10 µF directly on VBUS.
-- An eFuse (about 2.9 A limit, rated for 21 V) from VBUS to the output, enabled
-  by `OUT_EN` (`uio[4]`), with its fault output on `FAULT_N` (`uio[3]`, pulled up).
-- Output terminals for power supply cables, rated 5 A.
+- A TI TPD4S480 port protector between the connector and the FUSB302B: CC
+  short-to-VBUS protection up to 63 V (the FUSB302B CC pins are rated 6 V) and a
+  VBUS divider in front of the FUSB302B VBUS pin. Its FLT output shares `FAULT_N`.
+- A TVS on VBUS (standoff about 33 V) and at most 10 µF directly on VBUS.
+- An eFuse (60 V class, current limit 2.9 A for this chip) from VBUS to the
+  output, enabled by `OUT_EN` (`uio[4]`), with its fault output on `FAULT_N`
+  (`uio[3]`, pulled up).
+- Output terminals for power supply cables, rated 10 A. The power path is sized
+  for 5 A so the same board can serve a later EPR (28 V) design.
 - Optional LEDs on `FULL_3A` (`uio[5]`), `ATTACHED` (`uio[6]`) and
   `LOAD_STANDBY` (`uio[7]`).
 
-Only 3.3 V logic and ground cross the PMOD. VBUS (up to 21 V) must never reach
-the Tiny Tapeout board.
+Only 3.3 V logic and ground cross the PMOD. VBUS must never reach the Tiny
+Tapeout board.

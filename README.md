@@ -56,7 +56,7 @@ sequenceDiagram
 |---|---|---|
 | **Chip** (`tt_um_jianqianggu_avs_sink`) | sink policy (what to request and when), PD message building and parsing, MessageID counter, FUSB302B setup and polling over I2C, timeouts and Hard Reset decisions, button handling, display, `OUT_EN` and fault latch | anything analog; CC signalling; current limiting |
 | **FUSB302B** (daughterboard) | Rd terminations on CC1/CC2, BMC encode/decode, 4b5b, CRC-32, automatic GoodCRC, retries, VBUS detection, TX/RX FIFOs | message content (AVS is just data to it) |
-| **Daughterboard power path** | VBUS protection (TVS, CC OVP), input/output capacitance limits, the eFuse (current limit ~2.9 A, switching on `OUT_EN`, `FAULT_N`), output terminals | deciding the voltage |
+| **Daughterboard protection and power path** | TPD4S480 (CC short-to-VBUS protection, VBUS divider for the FUSB302B), TVS, input/output capacitance limits, the eFuse (current limit 2.9 A, switching on `OUT_EN`, `FAULT_N`), output terminals; sized for 5 A and 28 V so it is EPR-ready | deciding the voltage |
 | **Tiny Tapeout demo board** | 10 MHz clock, reset, 3.3 V supply, UP/DOWN inputs (`ui[0]`, `ui[1]`), 7-segment display (`uo_out`) | |
 | **Charger** | the actual voltage and current, its own over-current protection | |
 
@@ -67,7 +67,7 @@ Interface between chip and daughterboard (all 3.3 V, one PMOD on `uio`):
 | SCL | uio[0] | chip, open drain | I2C clock, 400 kHz, 4.7 kΩ pull-up on the daughterboard |
 | SDA | uio[1] | both, open drain | I2C data; FUSB302B address 0x22 |
 | INT_N | uio[2] | FUSB302B, open drain | interrupt; not used (the chip polls) |
-| FAULT_N | uio[3] | eFuse, open drain | low = over-current / fault; latched by the chip while the output is on |
+| FAULT_N | uio[3] | eFuse and TPD4S480 FLT, open drain | low = over-current, or a CC over-voltage event; latched by the chip while the output is on |
 | OUT_EN | uio[4] | chip | high = connect VBUS to the output: only in the 3 A AVS contract and not during the first 5 V to AVS transition |
 | FULL_3A | uio[5] | chip | contract is at 3 A |
 | ATTACHED | uio[6] | chip | FUSB302B configured, VBUS present |
